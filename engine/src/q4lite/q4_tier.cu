@@ -101,7 +101,41 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             vram_bytes += b;
         }
     }
-    const uint64_t host_bytes = total - vram_bytes;
+    // The same kernels can dereference slabs on a UVA peer. Keep the hot prefix
+    // local and fill the peer with the next-ranked slabs before using pinned RAM.
+    std::vector<uint8_t> on_peer(n, 0);
+    uint64_t peer_bytes = 0;
+#if !defined(STRATA_USE_HIP)
+    if (plan.peer_device >= 0 && vram_bytes < total) {
+        int access = 0;
+        if (plan.peer_device == device_ ||
+            cudaDeviceCanAccessPeer(&access, device_, plan.peer_device) != cudaSuccess || !access) {
+            err = "the requested expert peer does not support CUDA P2P from the compute GPU";
+            return false;
+        }
+        cudaError_t peer_status = cudaDeviceEnablePeerAccess(plan.peer_device, 0);
+        if (peer_status == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        else if (peer_status != cudaSuccess) {
+            err = cuda_err(peer_status, "enable expert peer access");
+            return false;
+        }
+        const uint64_t free = q4_free_device_bytes(plan.peer_device);
+        const uint64_t budget_peer = free > plan.peer_reserve_bytes ? free - plan.peer_reserve_bytes : 0;
+        cudaSetDevice(device_);
+        for (uint32_t k : order) {
+            if (expert_in_vram[k]) continue;
+            const uint64_t bytes = experts[k].body_bytes;
+            if (peer_bytes + bytes > budget_peer) break;
+            on_peer[k] = 1;
+            peer_bytes += bytes;
+        }
+        if (!peer_bytes) {
+            err = "the requested expert peer has insufficient free VRAM";
+            return false;
+        }
+    }
+#endif
+    const uint64_t host_bytes = total - vram_bytes - peer_bytes;
 
     // ---- pool and pinned block; placement in file order so that neighbouring slabs of one kind are contiguous in the pool
     std::vector<uint32_t> by_file(n);
@@ -109,9 +143,10 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     std::sort(by_file.begin(), by_file.end(), [&](uint32_t a, uint32_t b) { return file_off[a] < file_off[b]; });
     std::vector<uint64_t> pos(n);   // offset inside the pool (VRAM or host) the slab goes to
     {
-        uint64_t pv = 0, ph = 0;
+        uint64_t pv = 0, pp = 0, ph = 0;
         for (uint32_t k : by_file) {
             if (expert_in_vram[k]) { pos[k] = pv; pv += experts[k].body_bytes; }
+            else if (on_peer[k]) { pos[k] = pp; pp += experts[k].body_bytes; }
             else { pos[k] = ph; ph += experts[k].body_bytes; }
         }
     }
@@ -120,6 +155,13 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     if (vram_bytes) {
         e = cudaMalloc(reinterpret_cast<void**>(&sec4_), static_cast<size_t>(vram_bytes));
         if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (expert pool, " + std::to_string(vram_bytes >> 20) + " MiB)"); return false; }
+    }
+    if (peer_bytes) {
+        peer_device_ = plan.peer_device;
+        e = cudaSetDevice(peer_device_);
+        if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&peer_sec4_), static_cast<size_t>(peer_bytes));
+        cudaSetDevice(device_);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (peer expert pool)"); return false; }
     }
     if (host_bytes) {
         void* hp = nullptr;
@@ -183,11 +225,17 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
         size_t a = i;
         while (a < j) {
             const uint32_t k = by_file[a];
-            if (expert_in_vram[k]) {
+            if (expert_in_vram[k] || on_peer[k]) {
+                const bool peer = on_peer[k] != 0;
                 size_t b = a + 1;
                 uint64_t len = experts[k].body_bytes;
-                while (b < j && expert_in_vram[by_file[b]]) { len += experts[by_file[b]].body_bytes; ++b; }
-                e = cudaMemcpy(sec4_ + pos[k], stage + (file_off[k] - w0), static_cast<size_t>(len), cudaMemcpyHostToDevice);
+                const auto& tier = peer ? on_peer : expert_in_vram;
+                while (b < j && tier[by_file[b]]) { len += experts[by_file[b]].body_bytes; ++b; }
+                uint8_t* pool = peer ? peer_sec4_ : sec4_;
+                e = peer ? cudaSetDevice(peer_device_) : cudaSuccess;
+                if (e == cudaSuccess)
+                    e = cudaMemcpy(pool + pos[k], stage + (file_off[k] - w0), static_cast<size_t>(len), cudaMemcpyHostToDevice);
+                if (peer) cudaSetDevice(device_);
                 if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); ok = false; break; }
                 a = b;
             } else {
@@ -205,9 +253,11 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     rdna23_host_slabs.resize(n);
     rdna23_vram_slabs.resize(n);
     for (size_t k = 0; k < n; ++k) {
-        slabs[k] = expert_in_vram[k] ? sec4_ + pos[k] : h_dev + pos[k];
-        rdna23_host_slabs[k] = expert_in_vram[k] ? nullptr : (h_sec4_ + pos[k]);
-        rdna23_vram_slabs[k] = expert_in_vram[k] ? (sec4_ + pos[k]) : nullptr;
+        const auto* pool = expert_in_vram[k] ? sec4_ : on_peer[k] ? peer_sec4_ : h_dev;
+        slabs[k] = pool + pos[k];
+        rdna23_host_slabs[k] = (expert_in_vram[k] || on_peer[k]) ? nullptr : (h_sec4_ + pos[k]);
+        if (on_peer[k]) expert_in_vram[k] = 1;   // host stagers must not treat peer VRAM as pinned RAM
+        rdna23_vram_slabs[k] = expert_in_vram[k] ? slabs[k] : nullptr;
     }
     e = cudaMalloc(reinterpret_cast<void**>(&d_experts), n * sizeof(ExpertDesc));
     if (e == cudaSuccess) e = cudaMemcpy(d_experts, experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
@@ -215,11 +265,13 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     if (e == cudaSuccess) e = cudaMemcpy(slab_tab_, slabs.data(), n * sizeof(void*), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); return false; }
     d_slab_ptrs = slab_tab_;
-    d_sec4 = sec4_ ? sec4_ : h_dev;   // kernels address slabs through slab_ptrs; this only has to be non-null
+    d_sec4 = sec4_ ? sec4_ : peer_sec4_ ? peer_sec4_ : h_dev;   // kernels address slabs through slab_ptrs; this only has to be non-null
     expert_bytes = total;
-    expert_vram_bytes = vram_bytes;
+    expert_vram_bytes = vram_bytes + peer_bytes;
+    expert_peer_bytes = peer_bytes;
     expert_host_bytes = host_bytes;
     experts_vram = static_cast<int>(std::count(expert_in_vram.begin(), expert_in_vram.end(), 1));
+    experts_peer = static_cast<int>(std::count(on_peer.begin(), on_peer.end(), 1));
     experts_host = static_cast<int>(n) - experts_vram;
     if (!sync_rdna23_slab_split(err)) return false;
     cudaDeviceSynchronize();

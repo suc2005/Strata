@@ -121,6 +121,8 @@ struct LoadOptions {
 
 // Which routed experts live in VRAM (GpuModel::load_experts, q4_tier.cu).  The rest are read in place from pinned host memory through the slab_ptrs table.
 struct ExpertPlan {
+    int peer_device = -1;
+    uint64_t peer_reserve_bytes = 640ull << 20;
     uint64_t vram_budget = ~0ull;      // bytes of the VRAM pool for expert slabs (all of them when it is large enough)
     double vram_frac = -1.0;           // >= 0: instead, this fraction of the expert BYTES goes to VRAM (measurements)
     std::vector<uint32_t> order;       // (layer * n_exp + expert), hottest first; empty = expert id order
@@ -154,6 +156,8 @@ public:
     bool load_experts(const Q4File& f, const ExpertPlan& plan, std::string& err);
     uint64_t expert_vram_bytes = 0, expert_host_bytes = 0;
     int experts_vram = 0, experts_host = 0;
+    int experts_peer = 0;
+    uint64_t expert_peer_bytes = 0;
     ExpertTracker* tracker = nullptr;      // set by the elastic tier when the usage tracking is on
     float* d_usage = nullptr;              // the routed-expert counts since the last tick
     ExpertStager* stager = nullptr;        // set by the elastic tier when some experts live on the drive
@@ -199,6 +203,8 @@ private:
     uint8_t* arena_ = nullptr;
     size_t arena_size_ = 0;
     uint8_t* sec4_ = nullptr;
+    uint8_t* peer_sec4_ = nullptr;
+    int peer_device_ = -1;
     uint8_t* h_embed_buf_ = nullptr;
     uint8_t* h_sec4_ = nullptr;        // pinned host block of the experts that do not fit the card (load_experts)
     uint8_t* ple_seed_buf_ = nullptr;  // STRATA_HALO_Q4: device Q8_0 hot-seed PLE buffer
