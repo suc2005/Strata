@@ -2,6 +2,8 @@
 #
 #   cmake -S engine/src/q4lite -B build-q4lite -DQ4LITE_CUDA_ARCH="86" [-G Ninja]
 #   cmake --build build-q4lite -j
+# For the standalone S_K prefill kernels on V100, configure with
+# -DQ4LITE_CUDA_ARCH=70-real -DQ4LITE_SM70_PREFILL=ON.
 #
 # Compiles Ling's generic S_K kernels (src/ling32, not edited) and the Flash-Next kernels at the q4_lite geometry into its own target; the shape
 # component is `strata-q4-lite`.  strata-engine and strata-ling32 are not touched.
@@ -27,6 +29,13 @@ message(STATUS "strata-q4-lite version ${Q4LITE_VERSION}")
 
 set(Q4LITE_CUDA_ARCH "86" CACHE STRING "CUDA architectures (semicolon list)")
 option(Q4LITE_HIP "Build for AMD (HIP, wave32 RDNA2 / RDNA3 / RDNA4) instead of CUDA" OFF)
+option(Q4LITE_SM70_PREFILL "Enable SM70 prefill kernels for S_K projections" OFF)
+if(Q4LITE_SM70_PREFILL AND NOT Q4LITE_HIP)
+  if(NOT ";${Q4LITE_CUDA_ARCH};" MATCHES ";(70(-real|-virtual)?|all|all-major|native);")
+    message(FATAL_ERROR "Q4LITE_SM70_PREFILL requires an SM70 image in Q4LITE_CUDA_ARCH")
+  endif()
+  set_property(SOURCE q4_moe.cu APPEND PROPERTY COMPILE_DEFINITIONS Q4LITE_SM70_PREFILL=1)
+endif()
 set(Q4LITE_HIP_ARCH "gfx1201" CACHE STRING "HIP architectures (semicolon list)")
 if(Q4LITE_HIP)
   set(CMAKE_HIP_ARCHITECTURES ${Q4LITE_HIP_ARCH})   # before the first target
@@ -162,6 +171,13 @@ endif()
 
 # the prompt side of pictures (placeholder expansion, M-RoPE layout): no GPU, no weights
 enable_testing()
+if(Q4LITE_SM70_PREFILL AND NOT Q4LITE_HIP)
+  add_executable(q4_sm70_dense_test ${engine_root}/tests/q4lite/q4_sm70_dense_test.cpp)
+  target_link_libraries(q4_sm70_dense_test PRIVATE q4lite_gpu)
+  add_test(NAME q4_sm70_dense_test COMMAND q4_sm70_dense_test)
+  set_tests_properties(q4_sm70_dense_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_prompt_test.cpp)
 target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
 add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)
