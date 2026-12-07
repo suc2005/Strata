@@ -4,6 +4,8 @@ Qwen4-35B-A3B is the first public model on the `qwen4exp` architecture at the `q
 shape (`-DSTRATA_GEOMETRY=q4_lite`); the published GGUF needs three conversions first.  This page is the recipe that
 ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
 
+For CUDA expert parallelism with Qwen4 Ultra `.strata` weights, see [Qwen4 CUDA expert parallelism](QWEN4_CUDA_EP.md).
+
 ## 1. Build
 
 ```sh
