@@ -859,7 +859,12 @@ constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
     // HIP: no staging buffers (plain loads from global memory); the epilogue tile Cb aliases the start of the area and is at most TN * kTcCl * 4 = 17.4 KiB
     return kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
 #else
-    return 2 * TcStage<C>::kBytes + kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
+#if defined(Q4LITE_SM70_PREFILL)
+    const int stages = vx ? 1 : 2;   // Volta copies weights synchronously; one stage leaves more room for resident blocks
+#else
+    constexpr int stages = 2;
+#endif
+    return stages * TcStage<C>::kBytes + kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
 #endif
 }
 
@@ -1026,8 +1031,12 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
                                         const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p) {
     constexpr int SB = TcStage<C>::kBytes, NQ = TN / 16;
     auto pair_of = [&](int tk) { return pairs ? pairs[tk] : tok0 + tk; };
-    uint8_t* stg[2] = {smem, smem + SB};
-    __half* Ws = reinterpret_cast<__half*>(smem + 2 * SB);
+#if defined(Q4LITE_SM70_PREFILL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    constexpr int stages = 1;
+#else
+    constexpr int stages = 2;
+#endif
+    __half* Ws = reinterpret_cast<__half*>(smem + stages * SB);
     __half* Xh = Ws + kTcM * kTcLd;
     __half* Xl = Xh + TN * kTcLd;
     __half* Xm = Xl + ((MODE & 4) ? 0 : TN * kTcLd);
@@ -1082,20 +1091,25 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
         }
         if (tid < TN) Sx[tid] = rs;
     };
-    tc_stage_issue<C>(stg[0], wbase, row0, rows, nsb, sb0, tid);
-    dk::cp_async_commit();
+    if constexpr (stages == 2) {
+        tc_stage_issue<C>(smem, wbase, row0, rows, nsb, sb0, tid);
+        dk::cp_async_commit();
+    }
     fetch_x(sb0 * 4);
     store_x();
     for (int sb = sb0; sb < sb1; ++sb) {
-        if (sb + 1 < sb1) {
-            tc_stage_issue<C>(stg[(sb - sb0 + 1) & 1], wbase, row0, rows, nsb, sb + 1, tid);
+        if constexpr (stages == 1) {
+            // The last group's block barrier releases the previous superblock.
+            tc_stage_issue<C>(smem, wbase, row0, rows, nsb, sb, tid);
+        } else if (sb + 1 < sb1) {
+            tc_stage_issue<C>(smem + ((sb - sb0 + 1) & 1) * SB, wbase, row0, rows, nsb, sb + 1, tid);
             dk::cp_async_commit();
             dk::cp_async_wait<1>();
         } else {
             dk::cp_async_wait<0>();
         }
         __syncthreads();   // the staged superblock (and the first activation tile) is visible
-        const uint8_t* cur = stg[(sb - sb0) & 1];
+        const uint8_t* cur = smem + ((sb - sb0) % stages) * SB;
         const uint8_t* blk = tc_stage_row<C>(cur, wbase, grow, wr, nsb, sb);
         const uint8_t* blkA = tc_stage_row<C>(cur, wbase, row0 + rA < rows ? row0 + rA : row0, rA, nsb, sb);
         const uint8_t* blkB = tc_stage_row<C>(cur, wbase, row0 + rB < rows ? row0 + rB : row0, rB, nsb, sb);
@@ -1883,6 +1897,21 @@ std::map<cudaStream_t, DenseWs>& dense_map() {
     return m;
 }
 
+#if defined(Q4LITE_SM70_PREFILL)
+#include "q4_moe_sm70_dense.cuh"
+#endif
+
+cudaError_t reserve_dense_part(DenseWs& ws, size_t floats) {
+    if (floats <= ws.part_cap) return cudaSuccess;
+    const cudaError_t released = cudaFree(ws.part);
+    if (released != cudaSuccess) return released;
+    ws.part = nullptr;
+    ws.part_cap = 0;
+    const cudaError_t result = cudaMalloc(reinterpret_cast<void**>(&ws.part), floats * sizeof(float));
+    if (result == cudaSuccess) ws.part_cap = floats;
+    return result;
+}
+
 template <int C, int MODE, int TN>
 void dense_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
     const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem());
@@ -1943,7 +1972,8 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     int dev = 0;
     cudaGetDevice(&dev);
     int mode = g_dense_tc_mode;
-    if (tc_is_volta(dev)) mode &= ~4;
+    const bool volta = tc_is_volta(dev);
+    if (volta) mode &= ~4;
     if (mode != 1 && mode != 4) mode = 0;
     DenseWs* ws;
     {
@@ -1991,24 +2021,37 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
             }
         }
     }
+    static const bool pack_p = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+    const bool use_packed = code == 8 && qp && ep && (!W || pack_p);
+#if defined(Q4LITE_SM70_PREFILL)
+    if (volta && !use_packed && code == 8 && mode == 0 && !i8 && nz == 1 && N >= 64 && N % 32 == 0 && rows % 16 == 0) {
+        const size_t elements = static_cast<size_t>(rows) * K;
+        // Only one projection is expanded. Unsplit GEMMs can borrow the stream's split-K scratch.
+        const cudaError_t reserved = reserve_dense_part(*ws, elements / 2 + elements / 64);
+        if (reserved == cudaSuccess) {
+            auto* weights = reinterpret_cast<__half*>(ws->part);
+            float* scales = ws->part + elements / 2;
+            const size_t blocks = elements / 256;
+            k_volta_unpack_s8<<<static_cast<unsigned>((blocks + 7) / 8), 256, 0, s>>>(W, blocks, weights, scales);
+            k_volta_dense_s8<<<dim3((rows + 31) / 32, (N + 63) / 64), 128, 0, s>>>(weights, scales, ws->g.xh, ws->g.xl, ws->g.xs, rows, K, N, out, out_stride);
+            return true;
+        }
+        if (reserved != cudaErrorMemoryAllocation) return false;
+        cudaGetLastError();
+        // The tiled kernel needs no decoded weight buffer.
+    }
+#endif
     float* dst = out;
     int stride = out_stride;
     size_t zstride = 0;
     if (nz > 1) {
         const size_t need = static_cast<size_t>(nz) * N * rows;
-        if (need > ws->part_cap) {
-            cudaFree(ws->part);
-            ws->part = nullptr;
-            ws->part_cap = 0;
-            if (cudaMalloc(reinterpret_cast<void**>(&ws->part), need * 4) != cudaSuccess) { ws->part = nullptr; return false; }
-            ws->part_cap = need;
-        }
+        if (reserve_dense_part(*ws, need) != cudaSuccess) return false;
         dst = ws->part;
         stride = rows;
         zstride = static_cast<size_t>(N) * rows;
     }
-    static const bool pack_p = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
-    if (code == 8 && qp && ep && (!W || pack_p)) {
+    if (use_packed) {
         if (i8) dense8_ns_p(i8, tn, qp, ep, rows, K, N, ws->g, dst, stride, zstride, nz, s);
         else dense_mode_p(mode, tn, qp, ep, rows, K, N, ws->g, dst, stride, zstride, nz, s);
     } else if (i8) {
