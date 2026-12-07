@@ -222,6 +222,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     experts_vram = static_cast<int>(std::count(expert_in_vram.begin(), expert_in_vram.end(), 1));
     experts_peer = static_cast<int>(std::count(on_peer.begin(), on_peer.end(), 1));
     experts_vram += experts_peer;
+    if (peer_bytes) expert_on_peer = std::move(on_peer);
     experts_host = static_cast<int>(n) - experts_vram;
     cudaDeviceSynchronize();
     load_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

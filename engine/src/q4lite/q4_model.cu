@@ -320,6 +320,7 @@ void GpuModel::release() {
         peer_sec4_ = nullptr;
     }
     peer_device_ = -1;
+    expert_on_peer.clear();
     experts_peer = 0;
     expert_peer_bytes = 0;
     if (d_experts) cudaFree(d_experts);

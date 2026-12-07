@@ -63,6 +63,10 @@ public:
 
     void set_graphs(bool on);            // Q4-ELASTIC: off while the SSD tier is attached (it synchronises the stream at every MoE layer: nothing may be captured)
     void reset();                        // empty context: position 0, zero recurrent state / histories / caches
+    // Call after fixed-tier placement, before the first request.
+#if !defined(STRATA_USE_HIP)
+    bool enable_expert_parallel(bool decode, std::string& err);
+#endif
     // ---- pictures (--vision).  enable_mm() allocates the device M-RoPE table [max_ctx][3] (identity: text) and registers it for the rope kernels; it must be called before the first forward (the decode
     // graphs capture the table's address).  set_mm_positions() uploads the (t, h, w) of cells 0..cells-1 (host int32 [cells][3]); null = the identity again.  set_embd_rows() gives the NEXT forward() call
     // the embedding of some of its N rows: rows[i] (float [D], the model's true domain, no FWHT) replaces the token embedding of row i when not null; consumed by that call.  Rows are read during the call.

@@ -127,6 +127,8 @@ public:
     bool load_experts(const Q4File& f, const ExpertPlan& plan, std::string& err);
     uint64_t expert_vram_bytes = 0, expert_host_bytes = 0;
     int experts_vram = 0, experts_host = 0;
+    int expert_peer_device() const { return peer_device_; }
+    std::vector<uint8_t> expert_on_peer;
     int experts_peer = 0;
     uint64_t expert_peer_bytes = 0;
     ExpertTracker* tracker = nullptr;      // set by the elastic tier when the usage tracking is on
