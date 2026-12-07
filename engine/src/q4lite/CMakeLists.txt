@@ -170,3 +170,8 @@ add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)
 add_executable(q4_mtp_reserve_test ${engine_root}/tests/q4lite/q4_mtp_reserve_test.cpp)
 target_include_directories(q4_mtp_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_mtp_reserve_test COMMAND q4_mtp_reserve_test)
+
+if(NOT Q4LITE_HIP)
+  add_executable(q4_expert_parallel_test EXCLUDE_FROM_ALL ${engine_root}/tests/q4lite/q4_expert_parallel_test.cpp)
+  target_link_libraries(q4_expert_parallel_test PRIVATE q4lite_gpu)
+endif()

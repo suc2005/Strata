@@ -442,6 +442,13 @@ class StrataServe(unittest.TestCase):
             with mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}):
                 self.assertFalse(K.loop_direct_default(cfg))
 
+    def test_expert_parallel_reaches_the_standalone_engine_only_when_requested(self):
+        base = K.strata_engine_args(self.CFG, None, announce=False)
+        self.assertNotIn("--expert-parallel", base)
+        extra = ["--device", "1", "--peer-device", "0", "--elastic", "off", "--expert-parallel", "prefill"]
+        cfg = {**self.CFG, "args": self.CFG["args"] + extra}
+        self.assertEqual(K.strata_engine_args(cfg, None, announce=False), base + extra)
+
     def test_the_users_own_options_are_kept_when_the_engine_takes_them(self):
         cfg = {**self.CFG, "user_args": ["--chunk", "512"]}
         args = K.strata_engine_args(cfg, None, announce=False)
