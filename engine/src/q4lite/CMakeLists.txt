@@ -264,4 +264,7 @@ if(NOT Q4LITE_HIP)
   target_link_libraries(test_pr24_prefill PRIVATE q4lite_gpu)
   set_target_properties(test_pr24_prefill PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   add_test(NAME test_pr24_prefill COMMAND test_pr24_prefill)
+
+  add_executable(q4_expert_parallel_test EXCLUDE_FROM_ALL ${engine_root}/tests/q4lite/q4_expert_parallel_test.cpp)
+  target_link_libraries(q4_expert_parallel_test PRIVATE q4lite_gpu)
 endif()
