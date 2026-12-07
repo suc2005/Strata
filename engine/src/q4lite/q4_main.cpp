@@ -93,6 +93,7 @@ struct Opts {
 #else
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
 #endif
+    std::string expert_parallel = "off";
     int peer_device = -1;
     bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
@@ -171,6 +172,13 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
+        else if (a == "--expert-parallel") {
+            o.expert_parallel = next();
+            if (o.expert_parallel != "off" && o.expert_parallel != "prefill" && o.expert_parallel != "full") {
+                std::fprintf(stderr, "--expert-parallel expects off, prefill or full\n");
+                return false;
+            }
+        }
         else if (a == "--peer-device") {
             const char* value = next();
             char* end = nullptr;
@@ -570,6 +578,10 @@ int main(int argc, char** argv) {
     cudaSetDevice(o.device);
     bool integrated = false;
     free0 = q4_free_device_bytes(o.device, &total0, &integrated);
+    if (o.expert_parallel != "off" && o.peer_device < 0) {
+        std::fprintf(stderr, "--expert-parallel requires --peer-device and --elastic off\n");
+        return 2;
+    }
     if (o.peer_device >= 0 && o.elastic != 0) {
         std::fprintf(stderr, "--peer-device requires --elastic off\n");
         return 2;
@@ -722,6 +734,12 @@ int main(int argc, char** argv) {
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }
 
+#if !defined(STRATA_USE_HIP)
+    if (o.expert_parallel != "off" && !eng.enable_expert_parallel(o.expert_parallel == "full", err)) {
+        std::fprintf(stderr, "expert parallel: %s\n", err.c_str());
+        return 1;
+    }
+#endif
     // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is
     // left it is locked in RAM, otherwise its rows are read from the drive (4 KiB direct reads with a row cache).
     if (!o.ple.empty() && o.ple_io != "direct") {

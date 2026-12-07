@@ -1727,7 +1727,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
     end = DecodeEnd::Done;
     const bool use_graph = eng_.window_ok(K + 1);
-    const bool use_eager = !use_graph && gpu::rdna23_mtp_on(eng_.opt.device) && eng_.eager_spec_ok(K + 1);
+    const bool use_eager = !use_graph && eng_.eager_mtp_ok(K + 1);
     if (!use_graph && !use_eager) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
     mtp_.set_need_conf(lk_.mtp_tau > 0.0f);
@@ -2013,7 +2013,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
         if (const char* sk = std::getenv("STRATA_RDNA23_SPEC_K"); sk && sk[0]) K_eff = std::min(8, std::max(1, std::atoi(sk)));
         else if (K_eff == 2 && eng.host_experts() > 0) K_eff = 3;
     }
-    if ((graphs && eng.window_ok(K_eff + 1)) || (rdna23_mtp && eng.eager_spec_ok(K_eff + 1))) {
+    if ((graphs && eng.window_ok(K_eff + 1)) || eng.eager_mtp_ok(K_eff + 1)) {
         SpecDecoder dec(eng, mtp, K_eff);
         if (adaptive_boost) {
             LookupCfg lc;
@@ -2119,7 +2119,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0) ? 8 : 3;
     if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
-    if (!eng.window_ok(K + 1) && !(gpu::rdna23_mtp_on(eng.opt.device) && eng.eager_spec_ok(K + 1))) { err = "spec sampling needs the window graphs"; return false; }
+    if (!eng.window_ok(K + 1) && !eng.eager_mtp_ok(K + 1)) { err = "spec sampling needs the window graphs"; return false; }
     st = SpecStats();
     st.K = K;
     out.clear();

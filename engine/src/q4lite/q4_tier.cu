@@ -272,6 +272,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     expert_host_bytes = host_bytes;
     experts_vram = static_cast<int>(std::count(expert_in_vram.begin(), expert_in_vram.end(), 1));
     experts_peer = static_cast<int>(std::count(on_peer.begin(), on_peer.end(), 1));
+    if (peer_bytes) expert_on_peer = std::move(on_peer);
     experts_host = static_cast<int>(n) - experts_vram;
     if (!sync_rdna23_slab_split(err)) return false;
     cudaDeviceSynchronize();

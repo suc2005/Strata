@@ -124,50 +124,59 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
     ms.tc_mask = mask;
     return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
 }
-void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
-                const uint8_t* const* slab_override = nullptr, gpu::Q8Blk* d_xr_q8 = nullptr, gpu::Q8Blk* d_act_q8 = nullptr, bool xr_q8_ready = false) {
+struct ExpertCodes { unsigned gu = 0, dn = 0; };
+
+bool moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
+                const uint8_t* const* slab_override = nullptr, gpu::Q8Blk* d_xr_q8 = nullptr, gpu::Q8Blk* d_act_q8 = nullptr, bool xr_q8_ready = false,
+                const ExpertDesc* ep_desc = nullptr, ExpertCodes codes = {}) {
+    if (ep_desc && !codes.gu) return true;   // no experts on this device in this layer
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
     const uint8_t* const* slabs = slab_override ? slab_override : m.d_slab_ptrs;
+    const ExpertDesc* desc = ep_desc ? ep_desc : m.d_experts;
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
-    if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
-        gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, slabs, s);
+    if (!ep_desc && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+        gpu::moe_experts_fused(m.d_sec4, desc, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, slabs, s);
     } else if (grouped_min_n > 0 && ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
         gpu::grouped_tc_route(ms.gw, d_idx, P, s);
-        gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
-        gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
+        if (!gpu::grouped_tc_gu(ms.gw, m.d_sec4, desc, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ep_desc ? codes.gu : ms.tc_mask, s) && ep_desc) return false;
+        gpu::moe_act(m.d_sec4, desc, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
+        if (!gpu::grouped_tc_dn(ms.gw, m.d_sec4, desc, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ep_desc ? codes.dn : ms.tc_mask, s) && ep_desc) return false;
     } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
         if (d_xr_q8 && d_act_q8) {
             gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
-            gpu::grouped_gu_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr_q8, d_gu, s);
-            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs);
-            gpu::grouped_dn_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act_q8, d_ye, s);
+            gpu::grouped_gu_q8(ms.gw, m.d_sec4, desc, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr_q8, d_gu, s);
+            gpu::moe_act(m.d_sec4, desc, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs);
+            gpu::grouped_dn_q8(ms.gw, m.d_sec4, desc, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act_q8, d_ye, s);
         } else {
-            gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
-            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
-            gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s);
+            gpu::grouped_gu(ms.gw, m.d_sec4, desc, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
+            gpu::moe_act(m.d_sec4, desc, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
+            gpu::grouped_dn(ms.gw, m.d_sec4, desc, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s);
         }
     } else if (d_xr_q8 && d_act_q8) {
         // Blackwell FAST mode (Defect B1 fix): 72-byte Q8Blk __dp4a path for routed MoE decode
         gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
-        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr_q8, true, d_gu, s, slabs);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs);
-        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act_q8, true, d_ye, s, slabs);
+        gpu::moe_gu(m.d_sec4, desc, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr_q8, true, d_gu, s, slabs);
+        gpu::moe_act(m.d_sec4, desc, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs);
+        gpu::moe_dn(m.d_sec4, desc, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act_q8, true, d_ye, s, slabs);
     } else if (ms.q8_max > 0 && N <= ms.q8_max) {
         // STRATA_HALO_Q4 fast form (lossy, listed in HANDOFF.md): the rotated input and the expert activations as Q8_1 blocks, the dot products on v_dot4 (q4_moe.cu's Q8 = true kernels)
         if (!xr_q8_ready) gpu::quant_q8(d_xr, ms.q8x, N, c.D, false, s);   // xr is already in the FWHT-128 domain
-        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8x, true, d_gu, s, slabs);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, ms.q8a, true, s, slabs);
-        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8a, true, d_ye, s, slabs);
+        gpu::moe_gu(m.d_sec4, desc, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8x, true, d_gu, s, slabs);
+        gpu::moe_act(m.d_sec4, desc, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, ms.q8a, true, s, slabs);
+        gpu::moe_dn(m.d_sec4, desc, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8a, true, d_ye, s, slabs);
     } else {
-        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr, false, d_gu, s, slabs);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
-        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, false, d_ye, s, slabs);
+        gpu::moe_gu(m.d_sec4, desc, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr, false, d_gu, s, slabs);
+        gpu::moe_act(m.d_sec4, desc, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
+        gpu::moe_dn(m.d_sec4, desc, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, false, d_ye, s, slabs);
     }
+    return true;
 }
+#if !defined(STRATA_USE_HIP)
+#include "q4_expert_parallel.cuh"
+#endif
 
 // owner/gpu-rdna23: its moe_routed, unchanged but for the name, for the STRATA_RDNA23 layer path below (rdna23_check_device(dev).active only):
 // the RDNA2 prefill grouping, the code-list TC route and the forced grouped pass for its CPU / staged experts.
@@ -274,7 +283,7 @@ struct Q4Engine::Impl {
     int* d_keep = nullptr;             // device: the accepted count of the last window
     int* d_p0 = nullptr;               // device: the position of the window's first token
     int h_p0 = 0;
-    bool win_req = false, win_mode = false;
+    bool win_req = false, win_mode = false, eager_verify = false;
     int win_state[65] = {0};           // per n: 0 fresh, 1 warmed up (one eager window), 2 graphs captured
     cudaGraphExec_t gwin[65] = {nullptr}, gcom[65] = {nullptr}, gwin_fused[65] = {nullptr};
     int win_start_ctx[2] = {0, 0};
@@ -290,6 +299,9 @@ struct Q4Engine::Impl {
     int* d_iota = nullptr;
     size_t embrow_bytes = 0;
     MoeScratch moe;
+#if !defined(STRATA_USE_HIP)
+    std::unique_ptr<ExpertParallel> ep;
+#endif
     int32_t* d_mrope = nullptr;                 // --vision: the device table [max_ctx][3] of M-RoPE (t, h, w) per cell (mrope.hpp)
     const float* const* embd_rows = nullptr;    // set_embd_rows: picture rows of the next forward() (null entries = the token's own embedding)
     unsigned int* rctr = nullptr;   // the fused router's ticket counter
@@ -722,6 +734,9 @@ bool Q4Engine::select_slot(int k) {
 void Q4Engine::destroy() {
     if (!p_) return;
     Impl& I = *p_;
+#if !defined(STRATA_USE_HIP)
+    I.ep.reset();
+#endif
     if (g_ple_calls > 0 && std::getenv("STRATA_Q4_TIMING")) { std::fprintf(stderr, "q4lite timing: PLE gather (host) %.1f us per single-token forward over %ld calls\n", 1000.0 * g_ple_ms / g_ple_calls, g_ple_calls); g_ple_calls = 0; g_ple_ms = 0; }
     for (cudaGraphExec_t g : I.gexec) if (g) cudaGraphExecDestroy(g);
     I.gexec.clear();
@@ -878,6 +893,19 @@ void Q4Engine::reset() {
 
 bool Q4Engine::mm_enabled() const { return p_ && p_->d_mrope != nullptr; }
 
+#if !defined(STRATA_USE_HIP)
+bool Q4Engine::enable_expert_parallel(bool decode, std::string& err) {
+    if (!m_ || !m_->experts_peer) { err = "no experts resident on the peer"; return false; }
+    if (pos_ != 0 || p_->ep) { err = "enable expert parallel once before the first request"; return false; }
+    auto ep = std::make_unique<ExpertParallel>(opt.device, m_->expert_peer_device(), decode);
+    if (!ep->init(*m_, opt, err)) return false;
+    ep->eager_windows = decode && p_->graphs;
+    p_->ep = std::move(ep);
+    if (decode) p_->graphs = false;   // the primary and peer streams run eagerly, including MTP target verification
+    return true;
+}
+#endif
+
 bool Q4Engine::enable_mm(std::string& err) {
     if (!p_ || !m_) { err = "enable_mm: engine not initialised"; return false; }
     Impl& I = *p_;
@@ -971,7 +999,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     if (I.lru.active() && N <= 4) I.lru.sync_residency(*m_, I.s);
     // Stage 8: Lazily allocate double-buffered ping-pong VRAM stager on dedicated copy stream for partial-VRAM prefill
-    if (!I.pf_stage_tried && N >= 64 && !I.batch && !I.win_req && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && bw::host_stage_on(opt.device)) {
+    if (!I.pf_stage_tried && !I.ep && N >= 64 && !I.batch && !I.win_req && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && bw::host_stage_on(opt.device)) {
         I.pf_stage_tried = true;
         size_t freeb = 0, totb = 0;
         // Keep >= 384 MiB free headroom so subsequent decode/verify CUDA graphs & cuBLASLt scratch never OOM on 12-24 GB cards
@@ -1308,7 +1336,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
         // Phase 2 PR 2.2: MonoMoE + Mirage Weight-Major SwapAB MoE (M = 1..8, folded shared expert id=256, W2_TABLE, LAST-32 L2 prefetch).
         // Off by default (STRATA_Q4_MONOMOE=1); STRATA_Q4_MONOMOE_EXACT=1 / STRATA_Q4_ARCH_EXACT=1 selects FP32 reference tier.
-        if (arch::monomoe_on(opt.device) && N >= 1 && N <= 8 && !m_->stager && m_->experts_host == 0 && !opt.profile &&
+#if defined(STRATA_USE_HIP)
+        constexpr bool run_ep = false;
+#else
+        const bool run_ep = I.ep && (I.ep->decode || (N > 1 && !I.win_mode && !I.batch && !I.eager_verify));
+#endif
+        if (!run_ep && arch::monomoe_on(opt.device) && N >= 1 && N <= 8 && !m_->stager && m_->experts_host == 0 && !opt.profile &&
             e.sh_gate.p != nullptr && e.sh_up.p != nullptr && e.sh_down.p != nullptr &&
             c.n_exp <= 256 && c.top_k <= 8 && D <= 2048 && c.I_moe <= 512 && c.I_shared == c.I_moe) {
             gpu::moe_monomoe_prefetch_last32(m_->d_sec4, m_->d_experts, il, c.n_exp, m_->d_slab_ptrs, c.I_moe, opt.device, st);
@@ -1410,6 +1443,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
+#if !defined(STRATA_USE_HIP)
+        if (run_ep) {
+            if (!ep_routed(*I.ep, *m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, stage_err)) {
+                if (stage_err.empty()) stage_err = "expert parallel workspace unavailable";
+                return;
+            }
+        } else
+#endif
         if (gpu::rdna23_check_device(opt.device).active) {
             // owner/gpu-rdna23 (STRATA_RDNA23=1 on an RX 7900 XT / RX 6700 XT that passed its device guard): its layer path as it had it,
             // the Zen 5 CPU / VRAM hybrid, the staged prefill experts and moe_routed_rdna23. Every other device takes the path below.
@@ -2876,6 +2917,14 @@ cudaStream_t Q4Engine::stream() const { return p_->s; }
 int Q4Engine::halo_mode() const { return p_ ? p_->halo : 0; }
 bool Q4Engine::last_argmax_finite() const { return !p_ || p_->h_fin == 0; }
 
+bool Q4Engine::eager_mtp_ok(int N) const {
+    if (!eager_spec_ok(N)) return false;
+#if !defined(STRATA_USE_HIP)
+    if (p_->ep && p_->ep->eager_windows) return true;
+#endif
+    return gpu::rdna23_mtp_on(opt.device);
+}
+
 bool Q4Engine::eager_spec_ok(int N) const {
     return m_ && p_->mix && p_->cur == 0 && !p_->graphs && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows;
 }
@@ -2903,7 +2952,9 @@ bool Q4Engine::forward_spec_logits(const int* ids, int N, std::vector<float>* lo
         I.spec_verify = true;
         g_win_gemv = true;
     }
+    I.eager_verify = true;
     const bool ok = forward(ids, N, N, logits, err, argmax_out);
+    I.eager_verify = false;
     I.spec_verify = false;
     g_win_gemv = saved_win_gemv;
     if (!ok) return false;
