@@ -311,6 +311,17 @@ void GpuModel::release() {
     packed_bytes = 0;
     if (arena_) cudaFree(arena_);
     if (sec4_) cudaFree(sec4_);
+    if (peer_sec4_) {
+        int current = 0;
+        cudaGetDevice(&current);
+        cudaSetDevice(peer_device_);
+        cudaFree(peer_sec4_);
+        cudaSetDevice(current);
+        peer_sec4_ = nullptr;
+    }
+    peer_device_ = -1;
+    experts_peer = 0;
+    expert_peer_bytes = 0;
     if (d_experts) cudaFree(d_experts);
     if (slab_tab_) cudaFree(const_cast<uint8_t**>(slab_tab_));
     if (h_embed_buf_) cudaFreeHost(h_embed_buf_);

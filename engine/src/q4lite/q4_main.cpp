@@ -76,6 +76,7 @@ struct Opts {
 #else
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
 #endif
+    int peer_device = -1;
     bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
@@ -149,6 +150,13 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
+        else if (a == "--peer-device") {
+            const char* value = next();
+            char* end = nullptr;
+            const long device = std::strtol(value, &end, 10);
+            if (end == value || *end || device < 0 || device > 255) return false;
+            o.peer_device = static_cast<int>(device);
+        }
         else if (a == "--eos") o.eos_csv = next();
         else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
         else if (a == "--expert-frac") o.expert_frac = std::atof(next());
@@ -396,6 +404,16 @@ int main(int argc, char** argv) {
     cudaSetDevice(o.device);
     bool integrated = false;
     free0 = q4_free_device_bytes(o.device, &total0, &integrated);
+    if (o.peer_device >= 0 && o.elastic != 0) {
+        std::fprintf(stderr, "--peer-device requires --elastic off\n");
+        return 2;
+    }
+#if defined(STRATA_USE_HIP)
+    if (o.peer_device >= 0) {
+        std::fprintf(stderr, "--peer-device requires the CUDA backend\n");
+        return 2;
+    }
+#endif
     const int el_mode = o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0);   // auto: the elastic tier wherever the driver can map virtual memory
     void* ballast = nullptr;   // --vram-cap-mib: the card looks like N MiB (everything below sees the real free memory)
     if (o.vram_cap_mib > 0 && free0 > (static_cast<uint64_t>(o.vram_cap_mib) << 20)) {
@@ -491,12 +509,20 @@ int main(int argc, char** argv) {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
         ExpertPlan plan;
+        plan.peer_device = o.peer_device;
+        plan.peer_reserve_bytes = reserve;
         plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
         if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         plan.vram_frac = o.expert_frac;
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
         if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
+        if (model.experts_peer) {
+            std::printf("expert CUDA P2P: compute GPU %d has %d local experts (%.2f GiB), peer GPU %d has %d (%.2f GiB)\n",
+                        o.device, model.experts_vram - model.experts_peer,
+                        (model.expert_vram_bytes - model.expert_peer_bytes) / 1073741824.0,
+                        o.peer_device, model.experts_peer, model.expert_peer_bytes / 1073741824.0);
+        }
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
