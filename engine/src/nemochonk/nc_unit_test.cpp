@@ -2,6 +2,7 @@
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
+#include "nc_prefill_ep.hpp"
 #include "nc_gguf.hpp"
 #include "nc_elastic.hpp"
 #include "nc_kernels.cuh"
@@ -2347,6 +2348,35 @@ static bool test_max_verify_drafts() {
     return ok;
 }
 
+static bool test_prefill_ep_schedule() {
+    bool ok = !NcEngineOpts{}.prefill_ep;
+    // Cover all-hot, single-cold, uneven tails, saturated rings and a full layer.
+    for (int n : {0, 1, 2, 9, 10, 11, 19, 20, 21, 257, 512}) {
+        for (int capacity : {1, 4, 10, 32, 512}) {
+            for (int mask = 0; mask < 4; ++mask) {
+                const bool owner_ready = (mask & 1) != 0;
+                const bool helper_ready = (mask & 2) != 0;
+                int sent = 0;
+                bool prefer_helper = true;
+                while (sent < n) {
+                    const auto batch = nc_prefill_ep_batch(n - sent, capacity, owner_ready,
+                                                           helper_ready, prefer_helper);
+                    if (batch.count < 1 || batch.count > capacity || sent + batch.count > n) return false;
+                    if (!owner_ready) ok &= batch.helper;
+                    else if (!helper_ready) ok &= !batch.helper;
+                    else ok &= batch.helper == prefer_helper;
+                    sent += batch.count;
+                    prefer_helper = !batch.helper;
+                }
+                ok &= sent == n;
+            }
+        }
+    }
+    ok &= nc_prefill_ep_batch(11, 10, true, true, true).count == 6;
+    std::printf("[PASS/CHECK] prefill EP scheduling (default off, ring readiness, tails): %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_peer_link_decision() {
     auto link = [](double gbs, double us, size_t mem = 24ull << 30, int sm = 86) {
         NcHostLink l; l.ok = true; l.h2d_gbs = gbs; l.d2h_small_us = us; l.total_mem = mem; l.sm_version = sm; return l;
@@ -4055,6 +4085,7 @@ int main() {
     ok &= test_http_json_escape_utf8();
     ok &= test_tools_json_v15();
     ok &= test_peer_link_decision();
+    ok &= test_prefill_ep_schedule();
     ok &= test_max_verify_drafts();
     ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
