@@ -1815,11 +1815,15 @@ static bool test_mxfp4_tc_grouped_parity() {
     std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
     return true;
 #endif
-    if (!nc_device_has_bf16_tc(0)) {
-        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
+    bool supported = nc_device_has_bf16_tc(0);
+#ifdef NC_VOLTA_MXFP4
+    supported |= nc_device_sm_version(0) == 70;
+#endif
+    if (!supported) {
+        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d\n", nc_device_sm_version(0));
         return true;
     }
-    const int T = 32, L = 768, I = 768;
+    const int T = 64, L = 768, I = 4096;
     const float clamp_s = 16.0f;
     std::mt19937 rng(4242);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -1840,7 +1844,10 @@ static bool test_mxfp4_tc_grouped_parity() {
     }
     std::vector<int32_t> h_toks(T);
     std::vector<float> h_wts(T, 0.5f);
-    for (int t = 0; t < T; ++t) h_toks[t] = t;
+    for (int t = 0; t < T; ++t) {
+        h_toks[t] = (t * 17 + 3) % T;
+        h_wts[t] = 0.125f * (1 + t % 7);
+    }
 
     uint8_t *dw1p, *dw1s, *dw2p, *dw2s;
     __nv_bfloat16 *d_lat, *d_inter;
@@ -1854,7 +1861,7 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaMalloc(&d_acc_ref, (size_t)T * L * 4);
     cudaMalloc(&d_acc_tc, (size_t)T * L * 4);
     cudaMalloc(&d_toks, T * 4); cudaMalloc(&d_wts, T * 4);
-    cudaMalloc(&d_grp, sizeof(GpuExpertGroup));
+    cudaMalloc(&d_grp, 3 * sizeof(GpuExpertGroup));
 
     cudaMemcpy(dw1p, h_w1p.data(), h_w1p.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dw1s, h_w1s.data(), h_w1s.size(), cudaMemcpyHostToDevice);
@@ -1890,10 +1897,24 @@ static bool test_mxfp4_tc_grouped_parity() {
         nb  += (double)tc[i] * tc[i];
     }
     double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+    // Cover a single row, a partial second tile, and a nonzero group offset.
+    // The token-to-expert assignments and weights stay the same as the reference.
+    GpuExpertGroup tails[3] = {hgrp_tc, hgrp_tc, hgrp_tc};
+    tails[0].count = 1;
+    tails[1].tok_offset = 1;  tails[1].count = 17;
+    tails[2].tok_offset = 18; tails[2].count = T - 18;
+    cudaMemcpy(d_grp, tails, sizeof(tails), cudaMemcpyHostToDevice);
+    cudaMemset(d_inter, 0, (size_t)T * I * 2);
+    cudaMemset(d_acc_tc, 0, (size_t)T * L * 4);
+    nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, 3, d_toks, d_wts, d_inter, d_acc_tc, L, I, clamp_s, nullptr, true);
+    std::vector<float> split(tc.size());
+    const bool copied = cudaMemcpy(split.data(), d_acc_tc, split.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    const bool tails_ok = copied && split == tc;
+    std::printf("[PASS/CHECK] MXFP4 WMMA split groups (1/17/46): %s\n", tails_ok ? "OK" : "FAIL");
     cudaEvent_t ev0, ev1, ev2;
     cudaEventCreate(&ev0); cudaEventCreate(&ev1); cudaEventCreate(&ev2);
     // Warmup + saturated benchmark (64 groups x 32 tokens, L=3072, I=1024)
-    const int G_sat = 64, L_sat = 3072, I_sat = 1024;
+    const int T_sat = 32, G_sat = 64, L_sat = 3072, I_sat = 1024;
     std::vector<uint8_t> hw1p_s(I_sat * L_sat / 2, 0x35), hw1s_s(I_sat * L_sat / 32, 127);
     std::vector<uint8_t> hw2p_s(L_sat * I_sat / 2, 0x35), hw2s_s(L_sat * I_sat / 32, 127);
     uint8_t *dw1p_s, *dw1s_s, *dw2p_s, *dw2s_s;
@@ -1903,26 +1924,26 @@ static bool test_mxfp4_tc_grouped_parity() {
     GpuExpertGroup *d_grp_tc_s, *d_grp_ref_s;
     cudaMalloc(&dw1p_s, hw1p_s.size()); cudaMalloc(&dw1s_s, hw1s_s.size());
     cudaMalloc(&dw2p_s, hw2p_s.size()); cudaMalloc(&dw2s_s, hw2s_s.size());
-    cudaMalloc(&d_lat_s, (size_t)T * L_sat * 2);
-    cudaMalloc(&d_inter_s, (size_t)G_sat * T * I_sat * 2);
-    cudaMalloc(&d_acc_s, (size_t)T * L_sat * 4);
-    cudaMalloc(&d_toks_s, (size_t)G_sat * T * 4);
-    cudaMalloc(&d_wts_s, (size_t)G_sat * T * 4);
-    std::vector<int32_t> h_toks_s(G_sat * T);
-    for (int i = 0; i < G_sat * T; ++i) h_toks_s[i] = i % T;
-    std::vector<float> h_wts_s(G_sat * T, 0.125f);
+    cudaMalloc(&d_lat_s, (size_t)T_sat * L_sat * 2);
+    cudaMalloc(&d_inter_s, (size_t)G_sat * T_sat * I_sat * 2);
+    cudaMalloc(&d_acc_s, (size_t)T_sat * L_sat * 4);
+    cudaMalloc(&d_toks_s, (size_t)G_sat * T_sat * 4);
+    cudaMalloc(&d_wts_s, (size_t)G_sat * T_sat * 4);
+    std::vector<int32_t> h_toks_s(G_sat * T_sat);
+    for (int i = 0; i < G_sat * T_sat; ++i) h_toks_s[i] = i % T_sat;
+    std::vector<float> h_wts_s(G_sat * T_sat, 0.125f);
     cudaMemcpy(dw1p_s, hw1p_s.data(), hw1p_s.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dw1s_s, hw1s_s.data(), hw1s_s.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dw2p_s, hw2p_s.data(), hw2p_s.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dw2s_s, hw2s_s.data(), hw2s_s.size(), cudaMemcpyHostToDevice);
-    cudaMemset(d_lat_s, 0x3C, (size_t)T * L_sat * 2);
+    cudaMemset(d_lat_s, 0x3C, (size_t)T_sat * L_sat * 2);
     cudaMemcpy(d_toks_s, h_toks_s.data(), h_toks_s.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(d_wts_s, h_wts_s.data(), h_wts_s.size() * 4, cudaMemcpyHostToDevice);
     std::vector<GpuExpertGroup> v_tc_s, v_ref_s;
     for (int g = 0; g < G_sat; ++g) {
-        v_tc_s.push_back(GpuExpertGroup{dw1p_s, dw1s_s, dw2p_s, dw2s_s, g * T, T});
-        for (int off = 0; off < T; off += 8)
-            v_ref_s.push_back(GpuExpertGroup{dw1p_s, dw1s_s, dw2p_s, dw2s_s, g * T + off, 8});
+        v_tc_s.push_back(GpuExpertGroup{dw1p_s, dw1s_s, dw2p_s, dw2s_s, g * T_sat, T_sat});
+        for (int off = 0; off < T_sat; off += 8)
+            v_ref_s.push_back(GpuExpertGroup{dw1p_s, dw1s_s, dw2p_s, dw2s_s, g * T_sat + off, 8});
     }
     cudaMalloc(&d_grp_tc_s, v_tc_s.size() * sizeof(GpuExpertGroup));
     cudaMalloc(&d_grp_ref_s, v_ref_s.size() * sizeof(GpuExpertGroup));
@@ -1952,7 +1973,7 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
     cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc_ref); cudaFree(d_acc_tc);
     cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_grp);
-    return cos_sim > 0.999;
+    return tails_ok && std::isfinite(cos_sim) && cos_sim > 0.999;
 }
 
 static bool test_mmproj_gguf() {
