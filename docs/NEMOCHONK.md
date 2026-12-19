@@ -75,6 +75,36 @@ cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja -DCMAKE_BUILD_TYPE=Rel
 cmake --build build-nemochonk -j
 ```
 
+### Volta (Tesla V100, sm_70)
+
+Use the standalone build with an explicit architecture. Tested with CUDA 12.2 on two 16 GiB V100s.
+
+```sh
+cmake -S engine/src/nemochonk -B build-v100 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=70 -DNEMOCHONK_VOLTA_MXFP4=ON
+cmake --build build-v100 -j
+ctest --test-dir build-v100 --output-on-failure
+```
+
+`NEMOCHONK_VOLTA_MXFP4` enables FP16 WMMA tiles with FP32 accumulation for grouped MXFP4
+expert prefill on sm_70. Weights stay packed. Decode keeps the small-batch kernels.
+The option defaults to off. Leave it off to compare with the generic CUDA path.
+
+On older x86 hosts with AVX, SSSE3 and F16C, add `-DNEMOCHONK_MXFP4_AVX=ON` with GCC or Clang.
+This enables a CPU dot product for cold experts. Runtime dispatch still prefers AVX2 when available.
+
+For text with Unsloth UD-Q4_K_XL, point `MODEL` at the first GGUF shard. This example splits
+the blocks across both cards and streams cold experts to the GPU during prefill.
+Pinning the host expert cache takes about 45 GiB of locked RAM on this setup.
+Omit `STRATA_NC_PIN_COLD` if host memory is tight.
+
+```sh
+STRATA_PCIE_COLD_PREFILL=1 STRATA_NC_PIN_COLD=1 build-v100/strata-nemochonk \
+  --model "$MODEL" --gpus 2 --ctx 33792 --chunk 1024 --vram-reserve-gb 0.5 \
+  --cpu-threads 12 --promote 3 --cuda-graph 1 --expert-profile off \
+  --reasoning none --temp 0 --gen 128 --chat "Why is the sky blue?"
+```
+
 ### HIP (AMD RDNA 3, gfx1100)
 
 CUDA stays the default; `-DNEMOCHONK_HIP=ON` compiles the `.cu` sources as HIP through
