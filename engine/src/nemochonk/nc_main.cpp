@@ -146,6 +146,7 @@ void print_usage() {
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
         "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
         "  --prefill-ep 0|1       Split staged MXFP4 prefill across two P2P GPUs (default off). Requires pinned cold staging.\n"
+        "  --prefill-ep-cpu-max N Run cold groups of up to N tokens on the CPU with --prefill-ep 1 and overlap (0..8, default 0).\n"
         "  --cuda-graph 0|1       Decode / verify (T <= 6): replay each GDP block's segment as one CUDA graph instead of\n"
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
         "                         captured runs as before\n"
@@ -831,6 +832,14 @@ int main(int argc, char** argv) {
             const auto value = nx();
             if (value != "0" && value != "1") { std::fprintf(stderr, "--prefill-ep expects 0 or 1\n"); return 1; }
             opts.prefill_ep = (value == "1");
+        }
+        else if (a == "--prefill-ep-cpu-max") {
+            const auto value = nx();
+            if (value.size() != 1 || value[0] < '0' || value[0] > '8') {
+                std::fprintf(stderr, "--prefill-ep-cpu-max expects 0..8\n");
+                return 1;
+            }
+            opts.prefill_ep_cpu_max = value[0] - '0';
         }
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());

@@ -253,6 +253,7 @@ struct MoeLayerWeights {
     size_t host_arena_bytes = 0;
     size_t numa_off = SIZE_MAX;         // STRATA_NC_NUMA_SPLIT: host slices at or past this offset live on node 1
     bool numa_rows = false;             // STRATA_NC_NUMA_ROWS: each expert's first half of rows on node 0, second on node 1
+    bool prefill_ep = false;             // P2P, format and staging eligibility checked at load
     bool host_arena_pinned = false;     // STRATA_NC_PIN_COLD=1: cudaHostRegister'ed, cold PCIe prefill DMAs straight from it
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
@@ -3240,7 +3241,7 @@ struct NcEngine::Impl {
     // Phase 2: sync ONLY ev_router (GPU is busy with mixer + shared FFN!), build plan, kick off CPU pool + single H2D packet
     void sync_and_dispatch_moe(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                                int T, bool overlap_cpu, int promote_thresh, NcStats& stats,
-                               MoeDispatchPlan& plan) {
+                               MoeDispatchPlan& plan, int ep_cpu_max = 0) {
         const int L = cfg.expert_latent_dim;
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
@@ -3776,7 +3777,10 @@ struct NcEngine::Impl {
                 }
                 auto& cb = cpu_buckets[(size_t)e];
                 if (!cb.empty()) {
-                    if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
+                    // For small groups, a CPU job can finish before a full expert
+                    // would cross PCIe. Keep the standard CPU reduction and LRU.
+                    const bool keep_cpu = ep_cpu_max > 0 && (int)cb.size() <= ep_cpu_max;
+                    if (use_pcie_cold && !keep_cpu && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
                         plan.cold_pcie.push_back({e, std::move(cb)});
                     } else {
                         // K-quant AVX-512 rows decode each weight tile once for the whole token batch, so batch up to
@@ -4148,8 +4152,9 @@ struct NcEngine::Impl {
             prefer_helper = !batch.helper;
         }
 
-        // No CPU groups here. Borrow the owner's CPU merge buffer and the
-        // helper's last ring event. A new record does not change prior waits.
+        // Borrow the CPU merge buffer before its H2D upload. The partial
+        // add and that upload are ordered on owner.stream. Re-recording the
+        // helper's last ring event does not change earlier waits.
         NC_CUDA_CHECK(cudaSetDevice(helper.dev_id));
         NC_CUDA_CHECK(cudaMemcpyPeerAsync(owner.d_latent_cpu_in, owner.dev_id, helper.d_latent_accum,
                                          helper.dev_id, elems * sizeof(float), helper.stream));
@@ -4313,12 +4318,7 @@ struct NcEngine::Impl {
                         T, g.d_latent_in, true, skip_prep, true);
                     cudaEventRecord(g.ev_cold_compute[buf], g.stream);
                 }
-            } else if (helper && helper->cold_stage_slots > 0 && m.host_arena_pinned &&
-                       !m.is_kquant && (L & 31) == 0 && (I & 31) == 0 && plan.cpu_groups.empty() &&
-                       nc_mxfp4_tc_ok(g.sm_version) && nc_mxfp4_tc_ok(helper->sm_version) &&
-                       std::all_of(plan.cold_pcie.begin(), plan.cold_pcie.end(), [&](const auto& group) {
-                           return m.slices[(size_t)group.first].fmt == ExpertFmt::MXFP4;
-                       })) {
+            } else if (helper) {
                 if (!prefill_ep(g, *helper, m, cfg, plan, T, err)) return false;
             } else {
                 const int n = (int)plan.cold_pcie.size();
@@ -5910,6 +5910,25 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                          (double)pinned_b / (1024.0 * 1024.0 * 1024.0), secs);
         }
     }
+    if (opts.prefill_ep) {
+        const bool pair = n_gpus == 2 && impl_->p2p_ok && !impl_->peer.active() &&
+                          cfg_.expert_latent_dim % 32 == 0 && cfg_.expert_hidden_dim % 32 == 0 &&
+                          std::all_of(impl_->gpus.begin(), impl_->gpus.end(), [](const GpuCtx& gpu) {
+                              return gpu.cold_stage_slots > 0 && nc_mxfp4_tc_ok(gpu.sm_version);
+                          });
+        int eligible = 0;
+        for (auto& bw : impl_->blocks) {
+            if (bw.spec.ffn != FfnKind::MOE) continue;
+            auto& m = bw.moe;
+            m.prefill_ep = pair && m.host_arena_pinned && !m.is_strata_mixed && !m.is_kquant &&
+                           !m.slices.empty() && std::all_of(m.slices.begin(), m.slices.end(), [](const auto& slice) {
+                               return slice.fmt == ExpertFmt::MXFP4;
+                           });
+            if (m.prefill_ep) ++eligible;
+        }
+        std::fprintf(stderr, "[nc]   prefill EP: %d eligible MXFP4 layers, CPU group limit %d\n",
+                     eligible, opts.shortcut_overlap ? opts.prefill_ep_cpu_max : 0);
+    }
     placement_.total_vram_experts = total_vram_exp;
     placement_.total_peer_experts = total_peer_exp;
     placement_.total_moe_experts = total_moe_exp;
@@ -6564,15 +6583,14 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     const bool hprof = Impl::host_prof_on() && chunk == 1;
                     const double r_before = hprof ? Impl::host_prof().router_us : 0.0;
                     const auto hp0 = hprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    GpuCtx* helper = (chunk >= 32 && bw.moe.prefill_ep && chunk >= g.cold_stage_min_t)
+                                     ? &impl_->gpus[(size_t)(1 - gi)] : nullptr;
                     impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, chunk,
                                                  opts_.shortcut_overlap, opts_.promote_thresh,
-                                                 stats_, moe_plan);
+                                                 stats_, moe_plan,
+                                                 helper && opts_.shortcut_overlap ? opts_.prefill_ep_cpu_max : 0);
                     if (hprof) Impl::host_prof().dispatch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hp0).count()
                                                                 - (Impl::host_prof().router_us - r_before);
-                    GpuCtx* helper = nullptr;
-                    if (chunk >= 32 && opts_.prefill_ep && n_gpus == 2 && impl_->p2p_ok && !impl_->peer.active()) {
-                        helper = &impl_->gpus[(size_t)(1 - gi)];
-                    }
                     if (!impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk,
                                                   stats_, moe_plan, err, helper)) return false;
                     if (hprof) impl_->host_prof_tick(cfg_.num_moe_layers);

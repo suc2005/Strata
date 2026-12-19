@@ -35,6 +35,7 @@ struct NcEngineOpts {
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
     std::string expert_profile = "auto"; // --expert-profile PATH|auto|off: hot-expert preloading profile
     bool prefill_ep = false;           // split staged MXFP4 prefill across a P2P pipeline pair
+    int prefill_ep_cpu_max = 0;         // keep cold groups up to this size on the CPU during EP (0 = disabled)
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
