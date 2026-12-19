@@ -3715,11 +3715,39 @@ __device__ __forceinline__ uint4 nc_mxfp4_tile_input(uint4 v) {
     return make_uint4(nc_mxfp4_half_pair(v.x), nc_mxfp4_half_pair(v.y),
                       nc_mxfp4_half_pair(v.z), nc_mxfp4_half_pair(v.w));
 }
-__device__ __forceinline__ Mxfp4Tile nc_mxfp4_tile_weight(float x) { return __float2half_rn(x); }
+__device__ __forceinline__ void nc_mxfp4_store16(Mxfp4Tile* dst, uint2 packed, float scale_half) {
+    const uint32_t words[2] = {packed.x, packed.y};
+    // E2M1 values have a zero low byte in FP16. One permute looks up
+    // four magnitudes. Apply the signs before scaling pairs of weights.
+    // Only use half multiplication if the shared power of two fits exactly.
+    const float scale = 2.0f * scale_half;
+    if (scale >= 0x1p-24f && scale <= 0x1p15f) {
+        const __half2 factor = __float2half2_rn(scale);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q = words[j >> 1] >> ((j & 1) * 16);
+            const uint32_t mag = __byte_perm(0x3e3c3800u, 0x46444240u, q);
+            const uint32_t sign = (nc_prmt_u32(0x80808080u, 0x80808080u, q) << 1) & 0x80808080u;
+            const uint32_t lo = __byte_perm(0, mag | sign, 0x5040);
+            const uint32_t hi = __byte_perm(0, mag | sign, 0x7060);
+            __half2 a, b;
+            memcpy(&a, &lo, sizeof(a));
+            memcpy(&b, &hi, sizeof(b));
+            a = __hmul2(a, factor);
+            b = __hmul2(b, factor);
+            memcpy(dst + j * 4, &a, sizeof(a));
+            memcpy(dst + j * 4 + 2, &b, sizeof(b));
+        }
+        return;
+    }
+    #pragma unroll
+    for (int b = 0; b < 16; ++b) {
+        const uint32_t q = words[b >> 3] >> ((b & 7) * 4);
+        dst[b] = __float2half_rn(d_e2m1_2x_reg(q) * scale_half);
+    }
+}
 #else
 using Mxfp4Tile = __nv_bfloat16;
-__device__ __forceinline__ uint4 nc_mxfp4_tile_input(uint4 v) { return v; }
-__device__ __forceinline__ Mxfp4Tile nc_mxfp4_tile_weight(float x) { return nc_f32_to_bf16_dev(x); }
 #endif
 #endif
 
@@ -3857,9 +3885,15 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     if (tid < cnt) s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
     __syncthreads();
 
+#if __CUDA_ARCH__ == 700
     __shared__ __align__(32) Mxfp4Tile s_A[16][32];
     __shared__ __align__(32) Mxfp4Tile s_W[32][32];
     __shared__ __align__(32) float s_C[16][32];
+#else
+    __shared__ Mxfp4Tile s_A[16][32];
+    __shared__ Mxfp4Tile s_W[32][32];
+    __shared__ float s_C[16][32];
+#endif
 
     const int n_blocks = latent_dim >> 5;
     for (int t0 = 0; t0 < cnt; t0 += 16) {
@@ -3875,7 +3909,11 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                 if (r < tc) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(
                         latent_in + (int64_t)s_toks[t0 + r] * latent_dim + blk * 32 + c));
+#if __CUDA_ARCH__ == 700
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = nc_mxfp4_tile_input(v);
+#else
+                    *reinterpret_cast<uint4*>(&s_A[r][c]) = v;
+#endif
                 } else {
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
                 }
@@ -3889,15 +3927,19 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                     const uint8_t* wp = grp.w1_packed + (int64_t)gr * (latent_dim >> 1) + blk * 16 + half * 8;
                     const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(grp.w1_scale + (int64_t)gr * n_blocks + blk));
                     const uint2 w2 = *reinterpret_cast<const uint2*>(wp);
+#if __CUDA_ARCH__ == 700
+                    nc_mxfp4_store16(&s_W[rr][half * 16], w2, sc_half);
+#else
                     const uint32_t ww[2] = {w2.x, w2.y};
                     #pragma unroll
                     for (int u = 0; u < 2; ++u) {
                         uint32_t p = ww[u];
                         #pragma unroll
                         for (int b = 0; b < 8; ++b) {
-                            s_W[rr][half * 16 + u * 8 + b] = nc_mxfp4_tile_weight(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
+                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
                         }
                     }
+#endif
                 } else {
                     *reinterpret_cast<uint4*>(&s_W[rr][half * 16]) = make_uint4(0, 0, 0, 0);
                     *reinterpret_cast<uint4*>(&s_W[rr][half * 16 + 8]) = make_uint4(0, 0, 0, 0);
@@ -4077,9 +4119,15 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     }
     __syncthreads();
 
+#if __CUDA_ARCH__ == 700
     __shared__ __align__(32) Mxfp4Tile s_A[16][32];
     __shared__ __align__(32) Mxfp4Tile s_W[32][32];
     __shared__ __align__(32) float s_C[16][32];
+#else
+    __shared__ Mxfp4Tile s_A[16][32];
+    __shared__ Mxfp4Tile s_W[32][32];
+    __shared__ float s_C[16][32];
+#endif
 
     const int n_blocks = inter_dim >> 5;
     for (int t0 = 0; t0 < cnt; t0 += 16) {
@@ -4094,7 +4142,11 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                 if (r < tc) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(
                         inter_in + (int64_t)(grp.tok_offset + t0 + r) * inter_dim + blk * 32 + c));
+#if __CUDA_ARCH__ == 700
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = nc_mxfp4_tile_input(v);
+#else
+                    *reinterpret_cast<uint4*>(&s_A[r][c]) = v;
+#endif
                 } else {
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
                 }
@@ -4107,15 +4159,19 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                     const uint8_t* wp = grp.w2_packed + (int64_t)gr * (inter_dim >> 1) + blk * 16 + half * 8;
                     const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(grp.w2_scale + (int64_t)gr * n_blocks + blk));
                     const uint2 w2 = *reinterpret_cast<const uint2*>(wp);
+#if __CUDA_ARCH__ == 700
+                    nc_mxfp4_store16(&s_W[rr][half * 16], w2, sc_half);
+#else
                     const uint32_t ww[2] = {w2.x, w2.y};
                     #pragma unroll
                     for (int u = 0; u < 2; ++u) {
                         uint32_t p = ww[u];
                         #pragma unroll
                         for (int b = 0; b < 8; ++b) {
-                            s_W[rr][half * 16 + u * 8 + b] = nc_mxfp4_tile_weight(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
+                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
                         }
                     }
+#endif
                 } else {
                     *reinterpret_cast<uint4*>(&s_W[rr][half * 16]) = make_uint4(0, 0, 0, 0);
                     *reinterpret_cast<uint4*>(&s_W[rr][half * 16 + 8]) = make_uint4(0, 0, 0, 0);
