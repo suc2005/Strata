@@ -37,6 +37,24 @@ static inline float bf16_to_f32(uint16_t h) {
     return x;
 }
 
+static bool test_mxfp4_cpu_codes() {
+    // Exercise all 16 E2M1 codes in both nibble positions. The dot routine
+    // dispatches to the best available CPU implementation for this build.
+    constexpr float lut[8] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
+    uint8_t packed[16], scale = 126;
+    float x[32] = {};
+    for (int i = 0; i < 16; ++i) packed[i] = (uint8_t)(i | ((15 - i) << 4));
+    for (int i = 0; i < 32; ++i) {
+        x[i] = 1.0f;
+        const int q = (i & 1) ? 15 - i / 2 : i / 2;
+        const float expected = (q & 8 ? -0.5f : 0.5f) * lut[q & 7];
+        if (mxfp4_dot_f32_avx2(packed, &scale, x, 32) != expected) return false;
+        x[i] = 0.0f;
+    }
+    std::printf("[PASS/CHECK] MXFP4 CPU codes (%s): OK\n", active_mxfp4_cpu_isa());
+    return true;
+}
+
 static bool test_mxfp4_cpu_gpu_parity() {
     std::mt19937 rng(12345);
     const int L = 768, I = 4096;
@@ -103,7 +121,7 @@ static bool test_mxfp4_cpu_gpu_parity() {
         max_diff = std::max(max_diff, std::abs(a - b));
     }
     double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
-    std::printf("[PASS/CHECK] MXFP4 CPU(AVX2) vs GPU(CUDA): cos=%.7f max_abs=%.6f\n", cos_sim, max_diff);
+    std::printf("[PASS/CHECK] MXFP4 CPU vs GPU: cos=%.7f max_abs=%.6f\n", cos_sim, max_diff);
 
     cudaFree(d_x); cudaFree(d_inter); cudaFree(d_w1p); cudaFree(d_w1s); cudaFree(d_w2p); cudaFree(d_w2s);
     cudaFree(d_p1); cudaFree(d_ps1); cudaFree(d_p2); cudaFree(d_ps2);
@@ -3992,6 +4010,7 @@ int main() {
     ok &= test_auto_cpu_threads();
     ok &= test_kquant_cpu_avx512_parity();
     ok &= test_f32_to_bf16_cpu();
+    ok &= test_mxfp4_cpu_codes();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();

@@ -8,6 +8,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(NC_MXFP4_AVX)
+#include <immintrin.h>
+#endif
+
 #if defined(__linux__)
 #include <sched.h>
 #include <unistd.h>
@@ -96,9 +100,18 @@ bool nc_cpu_has_avx512() noexcept {
 #endif
 }
 
+#if defined(NC_MXFP4_AVX)
+static bool nc_cpu_has_avx_f16c() noexcept {
+    return __builtin_cpu_supports("avx") && __builtin_cpu_supports("ssse3") && __builtin_cpu_supports("f16c");
+}
+#endif
+
 const char* active_mxfp4_cpu_isa() noexcept {
     if (nc_cpu_has_avx512()) return "avx512-vnni";
     if (nc_cpu_has_avx2()) return "avx2-fma";
+#if defined(NC_MXFP4_AVX)
+    if (nc_cpu_has_avx_f16c()) return "avx-f16c";
+#endif
 #if defined(__aarch64__) || defined(_M_ARM64)
     return "neon";
 #else
@@ -278,6 +291,38 @@ static float mxfp4_dot_f32_neon(const uint8_t* packed_row, const uint8_t* scale_
 }
 #endif
 
+#if defined(NC_MXFP4_AVX)
+// Ivy Bridge has 256-bit floating point but only 128-bit integer shuffles.
+// Each E2M1 value has a zero low byte in FP16. Look up the high bytes, then
+// interleave the nibbles in activation order. Keep the scales and sums in FP32.
+__attribute__((target("avx,ssse3,f16c")))
+static float mxfp4_dot_avx_f16c(const uint8_t* packed, const uint8_t* scales,
+                                const float* x, int K) noexcept {
+    const __m128i lut = _mm_setr_epi8(0, 56, 60, 62, 64, 66, 68, 70,
+                                      -128, -72, -68, -66, -64, -62, -60, -58);
+    const __m128i mask = _mm_set1_epi8(15);
+    const __m128i zero = _mm_setzero_si128();
+    __m256 sum = _mm256_setzero_ps();
+    for (int b = 0; b < K / 32; ++b) {
+        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + 16 * b));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, mask));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), mask));
+        const __m128i a = _mm_unpacklo_epi8(lo, hi);
+        const __m128i c = _mm_unpackhi_epi8(lo, hi);
+        const float* xb = x + 32 * b;
+        const __m256 p0 = _mm256_mul_ps(_mm256_cvtph_ps(_mm_unpacklo_epi8(zero, a)), _mm256_loadu_ps(xb));
+        const __m256 p1 = _mm256_mul_ps(_mm256_cvtph_ps(_mm_unpackhi_epi8(zero, a)), _mm256_loadu_ps(xb + 8));
+        const __m256 p2 = _mm256_mul_ps(_mm256_cvtph_ps(_mm_unpacklo_epi8(zero, c)), _mm256_loadu_ps(xb + 16));
+        const __m256 p3 = _mm256_mul_ps(_mm256_cvtph_ps(_mm_unpackhi_epi8(zero, c)), _mm256_loadu_ps(xb + 24));
+        const __m256 dot = _mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3));
+        sum = _mm256_add_ps(sum, _mm256_mul_ps(dot, _mm256_set1_ps(e8m0_to_f32(scales[b]))));
+    }
+    __m128 v = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    v = _mm_hadd_ps(v, v);
+    return _mm_cvtss_f32(_mm_hadd_ps(v, v));
+}
+#endif
+
 static float mxfp4_dot_f32_scalar(const uint8_t* packed_row, const uint8_t* scale_row,
                                   const float* x, int K) noexcept {
     const int n_blocks = K >> 5;
@@ -307,6 +352,9 @@ float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
 #if defined(__aarch64__) || defined(_M_ARM64)
     return mxfp4_dot_f32_neon(packed_row, scale_row, x, K);
 #else
+#if defined(NC_MXFP4_AVX)
+    if (nc_cpu_has_avx_f16c()) return mxfp4_dot_avx_f16c(packed_row, scale_row, x, K);
+#endif
     return mxfp4_dot_f32_scalar(packed_row, scale_row, x, K);
 #endif
 }

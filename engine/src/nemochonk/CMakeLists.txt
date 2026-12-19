@@ -168,6 +168,10 @@ endif()
 
 # Per-TU SIMD flags: baseline ISA on nc_cpu_mxfp4.cpp, nc_sk_dispatch.cpp, sk_codecs_base.cpp; AVX2+FMA+F16C and
 # AVX-512 F/BW/VL/DQ+VNNI isolated in runtime-dispatched TUs only (never compile baseline TUs unconditionally with them)
+option(NEMOCHONK_MXFP4_AVX "Enable the runtime-dispatched MXFP4 AVX/F16C fallback on x86" OFF)
+if(NEMOCHONK_MXFP4_AVX AND _nc_is_x86 AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties(nc_cpu_mxfp4.cpp PROPERTIES COMPILE_DEFINITIONS NC_MXFP4_AVX=1)
+endif()
 option(NEMOCHONK_SAMPLING_AVX2 "Use runtime-dispatched AVX2 scans for host sampling on x86" OFF)
 if(_nc_is_x86)
   if(NEMOCHONK_SAMPLING_AVX2)
