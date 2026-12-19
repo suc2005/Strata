@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include "nc_prefill_ep.hpp"
 #include "nc_elastic.hpp"
 #include "nc_strata.hpp"
 #define NC_MMPROJ_STB_IMPL
@@ -4131,12 +4132,20 @@ struct NcEngine::Impl {
         NC_CUDA_CHECK(cudaMemsetAsync(helper.d_latent_accum, 0, elems * sizeof(float), helper.stream));
 
         const int n = (int)plan.cold_pcie.size();
-        const int batch = std::min(owner.cold_stage_slots, helper.cold_stage_slots);
-        for (int base = 0; base < n; base += batch) {
-            const int count = std::min(batch, n - base);
-            GpuCtx& target = (base / batch) % 2 ? owner : helper;
+        const int capacity = std::min(owner.cold_stage_slots, helper.cold_stage_slots);
+        bool prefer_helper = true;
+        for (int base = 0; base < n; ) {
+            const cudaError_t hr = cudaEventQuery(helper.ev_cold_compute[helper.cold_stage_cur]);
+            const cudaError_t gr = cudaEventQuery(owner.ev_cold_compute[owner.cold_stage_cur]);
+            if (hr != cudaErrorNotReady) NC_CUDA_CHECK(hr);
+            if (gr != cudaErrorNotReady) NC_CUDA_CHECK(gr);
+            const auto batch = nc_prefill_ep_batch(n - base, capacity, gr == cudaSuccess,
+                                                   hr == cudaSuccess, prefer_helper);
+            GpuCtx& target = batch.helper ? helper : owner;
             NC_CUDA_CHECK(cudaSetDevice(target.dev_id));
-            if (!stage_cold_batch(target, m, cfg, plan, T, base, count, err)) return false;
+            if (!stage_cold_batch(target, m, cfg, plan, T, base, batch.count, err)) return false;
+            base += batch.count;
+            prefer_helper = !batch.helper;
         }
 
         // No CPU groups here. Borrow the owner's CPU merge buffer and the
