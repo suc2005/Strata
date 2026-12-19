@@ -4118,10 +4118,44 @@ struct NcEngine::Impl {
         return true;
     }
 
+    // Both pipeline stages already own full-sized prefill scratch. The host
+    // has waited on the owner's router event, so its latent input is ready
+    // even when shared FFN and resident experts are still running.
+    static bool prefill_ep(GpuCtx& owner, GpuCtx& helper, MoeLayerWeights& m,
+                           const NcConfig& cfg, const MoeDispatchPlan& plan, int T,
+                           std::string& err) {
+        const size_t elems = (size_t)T * cfg.expert_latent_dim;
+        NC_CUDA_CHECK(cudaSetDevice(helper.dev_id));
+        NC_CUDA_CHECK(cudaMemcpyPeerAsync(helper.d_latent_in, helper.dev_id, owner.d_latent_in,
+                                         owner.dev_id, elems * sizeof(__nv_bfloat16), helper.stream));
+        NC_CUDA_CHECK(cudaMemsetAsync(helper.d_latent_accum, 0, elems * sizeof(float), helper.stream));
+
+        const int n = (int)plan.cold_pcie.size();
+        const int batch = std::min(owner.cold_stage_slots, helper.cold_stage_slots);
+        for (int base = 0; base < n; base += batch) {
+            const int count = std::min(batch, n - base);
+            GpuCtx& target = (base / batch) % 2 ? owner : helper;
+            NC_CUDA_CHECK(cudaSetDevice(target.dev_id));
+            if (!stage_cold_batch(target, m, cfg, plan, T, base, count, err)) return false;
+        }
+
+        // No CPU groups here. Borrow the owner's CPU merge buffer and the
+        // helper's last ring event. A new record does not change prior waits.
+        NC_CUDA_CHECK(cudaSetDevice(helper.dev_id));
+        NC_CUDA_CHECK(cudaMemcpyPeerAsync(owner.d_latent_cpu_in, owner.dev_id, helper.d_latent_accum,
+                                         helper.dev_id, elems * sizeof(float), helper.stream));
+        cudaEvent_t done = helper.ev_cold_compute[helper.cold_stage_cur ^ 1];
+        NC_CUDA_CHECK(cudaEventRecord(done, helper.stream));
+        NC_CUDA_CHECK(cudaSetDevice(owner.dev_id));
+        NC_CUDA_CHECK(cudaStreamWaitEvent(owner.stream, done, 0));
+        nc_add_f32(owner.d_latent_accum, owner.d_latent_cpu_in, (int64_t)elems, owner.stream);
+        return true;
+    }
+
     // Phase 3: run GPU routed experts, merge CPU cold experts, latent RMSNorm -> up_proj, async LRU promotion
     bool finish_moe_routed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                            __nv_bfloat16* routed_out, int T,
-                           NcStats& stats, MoeDispatchPlan& plan, std::string& err) {
+                           NcStats& stats, MoeDispatchPlan& plan, std::string& err, GpuCtx* helper = nullptr) {
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
 
@@ -4270,6 +4304,13 @@ struct NcEngine::Impl {
                         T, g.d_latent_in, true, skip_prep, true);
                     cudaEventRecord(g.ev_cold_compute[buf], g.stream);
                 }
+            } else if (helper && helper->cold_stage_slots > 0 && m.host_arena_pinned &&
+                       !m.is_kquant && (L & 31) == 0 && (I & 31) == 0 && plan.cpu_groups.empty() &&
+                       nc_mxfp4_tc_ok(g.sm_version) && nc_mxfp4_tc_ok(helper->sm_version) &&
+                       std::all_of(plan.cold_pcie.begin(), plan.cold_pcie.end(), [&](const auto& group) {
+                           return m.slices[(size_t)group.first].fmt == ExpertFmt::MXFP4;
+                       })) {
+                if (!prefill_ep(g, *helper, m, cfg, plan, T, err)) return false;
             } else {
                 const int n = (int)plan.cold_pcie.size();
                 for (int base = 0; base < n; base += g.cold_stage_slots) {
@@ -6519,8 +6560,12 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                                  stats_, moe_plan);
                     if (hprof) Impl::host_prof().dispatch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hp0).count()
                                                                 - (Impl::host_prof().router_us - r_before);
+                    GpuCtx* helper = nullptr;
+                    if (chunk >= 32 && opts_.prefill_ep && n_gpus == 2 && impl_->p2p_ok && !impl_->peer.active()) {
+                        helper = &impl_->gpus[(size_t)(1 - gi)];
+                    }
                     if (!impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk,
-                                                  stats_, moe_plan, err)) return false;
+                                                  stats_, moe_plan, err, helper)) return false;
                     if (hprof) impl_->host_prof_tick(cfg_.num_moe_layers);
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,

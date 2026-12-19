@@ -145,6 +145,7 @@ void print_usage() {
         "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
         "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
+        "  --prefill-ep 0|1       Split staged MXFP4 prefill across two P2P GPUs (default off). Requires pinned cold staging.\n"
         "  --cuda-graph 0|1       Decode / verify (T <= 6): replay each GDP block's segment as one CUDA graph instead of\n"
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
         "                         captured runs as before\n"
@@ -826,6 +827,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
+        else if (a == "--prefill-ep") {
+            const auto value = nx();
+            if (value != "0" && value != "1") { std::fprintf(stderr, "--prefill-ep expects 0 or 1\n"); return 1; }
+            opts.prefill_ep = (value == "1");
+        }
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
