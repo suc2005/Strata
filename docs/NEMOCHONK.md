@@ -105,6 +105,24 @@ STRATA_PCIE_COLD_PREFILL=1 STRATA_NC_PIN_COLD=1 build-v100/strata-nemochonk \
   --reasoning none --temp 0 --gen 128 --chat "Why is the sky blue?"
 ```
 
+#### Optional two-GPU expert prefill
+
+Add `--prefill-ep 1` to the pinned two-card example above to let both GPUs fetch
+and run cold MXFP4 experts. Use `--chunk 4096` and set `STRATA_NC_MIX_CHUNK=512`
+to try the split tested on two 16 GiB V100s. The GPU that owns the layer keeps its
+resident experts. The other GPU receives the latent input and returns a weighted sum.
+Decode keeps the original layer split and expert cache.
+
+This requires bidirectional CUDA peer access, the grouped MXFP4 WMMA path and cold
+staging on both cards. Check the eligible layer count at startup. Other layers and
+chunks below the staging threshold use the regular path. The option defaults to off.
+
+With CPU overlap enabled, `--prefill-ep-cpu-max 4` also sends cold groups of up to
+four tokens to the CPU pool. The range is 0 to 8. Start with 0 (the default) to
+measure GPU scheduling alone. Compare time to first token and steady decode on
+your prompts. The CPU cutoff depends on the host and the PCIe links. Changing
+the reduction order or the CPU split can change floating-point results and greedy tokens.
+
 ### HIP (AMD RDNA 3, gfx1100)
 
 CUDA stays the default; `-DNEMOCHONK_HIP=ON` compiles the `.cu` sources as HIP through
