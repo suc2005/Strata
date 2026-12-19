@@ -4041,10 +4041,87 @@ struct NcEngine::Impl {
         }
     }
 
+    // One ring entry owns both the packed weights and the route descriptors
+    // until the last W2 read. The slot size and group bound are per device.
+    static bool stage_cold_batch(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
+                                 const MoeDispatchPlan& plan, int T, int base, int n_exp,
+                                 std::string& err) {
+        const int L = cfg.expert_latent_dim;
+        const int I = cfg.expert_hidden_dim;
+        const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
+        const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u) : ((mxfp4_tc_shape && nc_mxfp4_tc_ok(g.sm_version)) ? 64u : 8u);
+        const int buf = g.cold_stage_cur;
+        g.cold_stage_cur ^= 1;
+        NC_CUDA_CHECK(cudaEventSynchronize(g.ev_cold_compute[buf]));
+
+        int c_grps = 0, c_toks = 0;
+        uint8_t* h_stage_base = g.h_cold_stage[buf];
+        uint8_t* d_stage_base = g.d_cold_stage[buf];
+        for (int si = 0; si < n_exp; ++si) {
+            const int e = plan.cold_pcie[(size_t)(base + si)].first;
+            const auto& toks = plan.cold_pcie[(size_t)(base + si)].second;
+            const size_t off = (size_t)si * m.eb.total();
+            if (m.host_arena_pinned) {
+                NC_CUDA_CHECK(cudaMemcpyAsync(d_stage_base + off, m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice, g.copy_stream));
+            } else {
+                std::memcpy(h_stage_base + off, m.host_w1_p(e), m.eb.total());
+            }
+            const uint8_t* dw1_p = d_stage_base + off;
+            const uint8_t* dw1_s = dw1_p + m.eb.w1_packed;
+            const uint8_t* dw2_p = dw1_s + m.eb.w1_scale;
+            const uint8_t* dw2_s = dw2_p + m.eb.w2_packed;
+            for (size_t ti = 0; ti < toks.size(); ti += max_cg) {
+                const int c = (int)std::min<size_t>(max_cg, toks.size() - ti);
+                GpuExpertGroup grp;
+                grp.w1_packed  = dw1_p;
+                grp.w1_scale   = dw1_s;
+                grp.w2_packed  = dw2_p;
+                grp.w2_scale   = dw2_s;
+                grp.tok_offset = c_toks;
+                grp.count      = c;
+                g.h_cold_groups[buf][c_grps++] = grp;
+                for (int j = 0; j < c; ++j) {
+                    g.h_cold_tok[buf][c_toks + j] = toks[ti + j].first;
+                    g.h_cold_wt[buf][c_toks + j]  = toks[ti + j].second;
+                }
+                c_toks += c;
+            }
+        }
+        if (!m.host_arena_pinned) {
+            NC_CUDA_CHECK(cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(),
+                            cudaMemcpyHostToDevice, g.copy_stream));
+        }
+        NC_CUDA_CHECK(cudaMemcpyAsync(g.d_cold_groups[buf], g.h_cold_groups[buf], (size_t)c_grps * sizeof(GpuExpertGroup),
+                        cudaMemcpyHostToDevice, g.copy_stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(g.d_cold_tok[buf], g.h_cold_tok[buf], (size_t)c_toks * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, g.copy_stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(g.d_cold_wt[buf], g.h_cold_wt[buf], (size_t)c_toks * sizeof(float),
+                        cudaMemcpyHostToDevice, g.copy_stream));
+        NC_CUDA_CHECK(cudaEventRecord(g.ev_cold_copy[buf], g.copy_stream));
+
+        NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream, g.ev_cold_copy[buf], 0));
+        if (m.is_kquant) {
+            const __nv_bfloat16* kq_lat_in = (base == 0 && plan.n_gpu_tasks == 0) ? g.d_latent_in : nullptr;
+            nc_kquant_experts_gpu_grouped(
+                m.w1_qtype, m.w2_qtype, kq_lat_in, T,
+                g.d_cold_groups[buf], c_grps, c_toks,
+                g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter,
+                g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
+                L, I, cfg.clamp_scale, g.stream);
+        } else {
+            nc_mxfp4_experts_gpu_grouped(
+                g.d_latent_in, g.d_cold_groups[buf], c_grps,
+                g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter, g.d_latent_accum,
+                L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape && nc_mxfp4_tc_ok(g.sm_version));
+        }
+        NC_CUDA_CHECK(cudaEventRecord(g.ev_cold_compute[buf], g.stream));
+        return true;
+    }
+
     // Phase 3: run GPU routed experts, merge CPU cold experts, latent RMSNorm -> up_proj, async LRU promotion
-    void finish_moe_routed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
+    bool finish_moe_routed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                            __nv_bfloat16* routed_out, int T,
-                           NcStats& stats, MoeDispatchPlan& plan) {
+                           NcStats& stats, MoeDispatchPlan& plan, std::string& err) {
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
 
@@ -4194,77 +4271,11 @@ struct NcEngine::Impl {
                     cudaEventRecord(g.ev_cold_compute[buf], g.stream);
                 }
             } else {
-            const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
-            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u) : ((mxfp4_tc_shape && nc_mxfp4_tc_ok(g.sm_version)) ? 64u : 8u);
-            const int n_total = (int)plan.cold_pcie.size();
-            for (int base = 0; base < n_total; base += g.cold_stage_slots) {
-                const int buf = g.cold_stage_cur;
-                g.cold_stage_cur ^= 1;
-                const int n_exp = std::min(g.cold_stage_slots, n_total - base);
-                cudaEventSynchronize(g.ev_cold_compute[buf]);
-
-                int c_grps = 0, c_toks = 0;
-                uint8_t* h_stage_base = g.h_cold_stage[buf];
-                uint8_t* d_stage_base = g.d_cold_stage[buf];
-                for (int si = 0; si < n_exp; ++si) {
-                    const int e = plan.cold_pcie[(size_t)(base + si)].first;
-                    const auto& toks = plan.cold_pcie[(size_t)(base + si)].second;
-                    const size_t off = (size_t)si * m.eb.total();
-                    if (m.host_arena_pinned) {
-                        cudaMemcpyAsync(d_stage_base + off, m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice, g.copy_stream);
-                    } else {
-                        std::memcpy(h_stage_base + off, m.host_w1_p(e), m.eb.total());
-                    }
-                    const uint8_t* dw1_p = d_stage_base + off;
-                    const uint8_t* dw1_s = dw1_p + m.eb.w1_packed;
-                    const uint8_t* dw2_p = dw1_s + m.eb.w1_scale;
-                    const uint8_t* dw2_s = dw2_p + m.eb.w2_packed;
-                    for (size_t ti = 0; ti < toks.size(); ti += max_cg) {
-                        const int c = (int)std::min<size_t>(max_cg, toks.size() - ti);
-                        GpuExpertGroup grp;
-                        grp.w1_packed  = dw1_p;
-                        grp.w1_scale   = dw1_s;
-                        grp.w2_packed  = dw2_p;
-                        grp.w2_scale   = dw2_s;
-                        grp.tok_offset = c_toks;
-                        grp.count      = c;
-                        g.h_cold_groups[buf][c_grps++] = grp;
-                        for (int j = 0; j < c; ++j) {
-                            g.h_cold_tok[buf][c_toks + j] = toks[ti + j].first;
-                            g.h_cold_wt[buf][c_toks + j]  = toks[ti + j].second;
-                        }
-                        c_toks += c;
-                    }
+                const int n = (int)plan.cold_pcie.size();
+                for (int base = 0; base < n; base += g.cold_stage_slots) {
+                    const int count = std::min(g.cold_stage_slots, n - base);
+                    if (!stage_cold_batch(g, m, cfg, plan, T, base, count, err)) return false;
                 }
-                if (!m.host_arena_pinned) {
-                    cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(),
-                                    cudaMemcpyHostToDevice, g.copy_stream);
-                }
-                cudaMemcpyAsync(g.d_cold_groups[buf], g.h_cold_groups[buf], (size_t)c_grps * sizeof(GpuExpertGroup),
-                                cudaMemcpyHostToDevice, g.copy_stream);
-                cudaMemcpyAsync(g.d_cold_tok[buf], g.h_cold_tok[buf], (size_t)c_toks * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, g.copy_stream);
-                cudaMemcpyAsync(g.d_cold_wt[buf], g.h_cold_wt[buf], (size_t)c_toks * sizeof(float),
-                                cudaMemcpyHostToDevice, g.copy_stream);
-                cudaEventRecord(g.ev_cold_copy[buf], g.copy_stream);
-
-                cudaStreamWaitEvent(g.stream, g.ev_cold_copy[buf], 0);
-                if (m.is_kquant) {
-                    const __nv_bfloat16* kq_lat_in = (base == 0 && plan.n_gpu_tasks == 0) ? g.d_latent_in : nullptr;
-                    nc_kquant_experts_gpu_grouped(
-                        m.w1_qtype, m.w2_qtype, kq_lat_in, T,
-                        g.d_cold_groups[buf], c_grps, c_toks,
-                        g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter,
-                        g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream);
-                } else {
-                    nc_mxfp4_experts_gpu_grouped(
-                        g.d_latent_in, g.d_cold_groups[buf], c_grps,
-                        g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape && nc_mxfp4_tc_ok(g.sm_version));
-                }
-                cudaEventRecord(g.ev_cold_compute[buf], g.stream);
-            }
             }
         }
 
@@ -4422,13 +4433,14 @@ struct NcEngine::Impl {
                 m.promo_in_flight = true;
             }
         }
+        return true;
     }
 
     // Batched MTP forward (T=1 for drafting/boundary, T=chunk-1 for fast prefill KV catchup)
-    void run_mtp_batch(GpuCtx& gl, const NcConfig& cfg, const int* tok_ids, const __nv_bfloat16* prev_h,
-                       int T, __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats,
+    bool run_mtp_batch(GpuCtx& gl, const NcConfig& cfg, const int* tok_ids, const __nv_bfloat16* prev_h,
+                       int T, __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats, std::string& err,
                        bool is_speculative_draft = false, int dmtp5_slot = 0) {
-        if (T <= 0) return;
+        if (T <= 0) return true;
         const int H = cfg.dim;
         auto& m = mtp;
         stage_token_embeddings(tok_ids, T, H, cfg.vocab_size, h_emb_stage);
@@ -4477,19 +4489,20 @@ struct NcEngine::Impl {
         }
         queue_moe_shared(gl, m.moe, cfg, gl.d_ffn_in, gl.d_shared_out, T);
         sync_and_dispatch_moe(gl, m.moe, cfg, T, has_sc && overlap_cpu, promote_thresh, stats, plan);
-        finish_moe_routed(gl, m.moe, cfg, gl.d_routed_out, T, stats, plan);
+        if (!finish_moe_routed(gl, m.moe, cfg, gl.d_routed_out, T, stats, plan, err)) return false;
 
         nc_add_bf16(gl.d_routed_out, gl.d_shared_out, gl.d_ffn_out, (int64_t)T * H, gl.stream);
         nc_add_bf16(gl.d_mtp_res, gl.d_ffn_out, gl.d_mtp_res, (int64_t)T * H, gl.stream);
         if (out_h != nullptr) {
             nc_rmsnorm_bf16(gl.d_mtp_res, m.final_norm, out_h, T, H, cfg.norm_eps, gl.stream);
         }
+        return true;
     }
 
-    void run_mtp_step(GpuCtx& gl, const NcConfig& cfg, int tok_id, const __nv_bfloat16* prev_h,
-                      __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats,
+    bool run_mtp_step(GpuCtx& gl, const NcConfig& cfg, int tok_id, const __nv_bfloat16* prev_h,
+                      __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats, std::string& err,
                       bool is_speculative_draft = false, int dmtp5_slot = 0) {
-        run_mtp_batch(gl, cfg, &tok_id, prev_h, 1, out_h, overlap_cpu, promote_thresh, stats, is_speculative_draft, dmtp5_slot);
+        return run_mtp_batch(gl, cfg, &tok_id, prev_h, 1, out_h, overlap_cpu, promote_thresh, stats, err, is_speculative_draft, dmtp5_slot);
     }
 };
 
@@ -6506,7 +6519,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                                  stats_, moe_plan);
                     if (hprof) Impl::host_prof().dispatch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hp0).count()
                                                                 - (Impl::host_prof().router_us - r_before);
-                    impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, stats_, moe_plan);
+                    if (!impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk,
+                                                  stats_, moe_plan, err)) return false;
                     if (hprof) impl_->host_prof_tick(cfg_.num_moe_layers);
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
@@ -6545,16 +6559,16 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         // an existing sequence (had_prev || done > 0), then batch-populate the remaining chunk - 1 pairs.
         if (token_ids && impl_->mtp.loaded) {
             if ((done > 0 || had_prev) && impl_->mtp.pos < opts_.max_ctx) {
-                impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,
-                                    nullptr, opts_.shortcut_overlap, 0, stats_);
+                if (!impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,
+                                         nullptr, opts_.shortcut_overlap, 0, stats_, err)) return false;
             }
             if (chunk > 1) {
                 int mtp_batch = std::min(chunk - 1, opts_.max_ctx - impl_->mtp.pos);
                 // With STRATA_NC_MIX_CHUNK the MTP buffers hold mix_chunk tokens: catch up in pieces (causal, same result).
                 const int piece = impl_->mix_chunk > 0 ? impl_->mix_chunk : mtp_batch;
                 for (int o = 0; o < mtp_batch; o += piece) {
-                    impl_->run_mtp_batch(gl, cfg_, token_ids + done + 1 + o, gl.d_final_h + (size_t)o * H,
-                                         std::min(piece, mtp_batch - o), nullptr, opts_.shortcut_overlap, 0, stats_);
+                    if (!impl_->run_mtp_batch(gl, cfg_, token_ids + done + 1 + o, gl.d_final_h + (size_t)o * H,
+                                              std::min(piece, mtp_batch - o), nullptr, opts_.shortcut_overlap, 0, stats_, err)) return false;
                 }
             }
         }
@@ -6699,8 +6713,8 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }();
         for (int d = 0; d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
-            impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
-                                opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0, d);
+            if (!impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
+                                     opts_.shortcut_overlap, opts_.promote_thresh, stats_, err, d > 0, d)) return false;
             cur_h = gl.d_final_h;
             if (use_draft32k && gl.draft32k_n > 0) {
                 nc_mxfp4_shortlist_argmax_gpu(gl.d_final_h, gl.d_draft32k_w, gl.d_draft32k_s,
@@ -6865,13 +6879,13 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         if (impl_->mtp.loaded) {
             if (used_lookup) {
                 if (m.pos < opts_.max_ctx) {
-                    impl_->run_mtp_step(gl, cfg_, last_token, gl.d_mtp_x, nullptr,
-                                        opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+                    if (!impl_->run_mtp_step(gl, cfg_, last_token, gl.d_mtp_x, nullptr,
+                                             opts_.shortcut_overlap, opts_.promote_thresh, stats_, err)) return false;
                 }
                 if (accepted > 0 && m.pos < opts_.max_ctx) {
                     const int catchup = std::min(accepted, opts_.max_ctx - m.pos);
-                    impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, catchup, nullptr,
-                                         opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+                    if (!impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, catchup, nullptr,
+                                              opts_.shortcut_overlap, opts_.promote_thresh, stats_, err)) return false;
                 }
             } else {
                 m.pos = saved_mtp_pos + accepted + 1;
@@ -6883,19 +6897,19 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         if (used_lookup) {
             if (m.pos < opts_.max_ctx) {
-                impl_->run_mtp_step(gl, cfg_, last_token, gl.d_mtp_x, nullptr,
-                                    opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+                if (!impl_->run_mtp_step(gl, cfg_, last_token, gl.d_mtp_x, nullptr,
+                                         opts_.shortcut_overlap, opts_.promote_thresh, stats_, err)) return false;
             }
             if (accepted > 0 && m.pos < opts_.max_ctx) {
                 const int catchup = std::min(accepted, opts_.max_ctx - m.pos);
-                impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, catchup, nullptr,
-                                     opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+                if (!impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, catchup, nullptr,
+                                          opts_.shortcut_overlap, opts_.promote_thresh, stats_, err)) return false;
             }
         } else {
             m.pos = saved_mtp_pos + accepted;
             if (m.pos < opts_.max_ctx && accepted > 0) {
-                impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
-                                    gl.d_mtp_x, false, 0, stats_);
+                if (!impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
+                                         gl.d_mtp_x, false, 0, stats_, err)) return false;
             }
         }
     }
