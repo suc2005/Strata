@@ -3698,7 +3698,32 @@ __device__ __forceinline__ uint8_t nc_e2m1_to_e4m3_u8(uint32_t nib) {
 }
 #endif
 
-// Tensor Core Grouped Prefill W1+ReLU^2 (sm_120a native mxf8f6f4 block-scaled MMA, sm_80..sm_90 WMMA BF16)
+// Keep the BF16 storage interface on Volta. Only the WMMA input tiles are
+// FP16, with FP32 accumulation. WMMA handles the SM-specific fragment layout.
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800 || (defined(NC_VOLTA_MXFP4) && __CUDA_ARCH__ == 700))
+#define NC_MXFP4_WMMA_TILE 1
+#if __CUDA_ARCH__ == 700
+using Mxfp4Tile = __half;
+__device__ __forceinline__ uint32_t nc_mxfp4_half_pair(uint32_t x) {
+    const float2 f = nc_bf162_to_f32x2_dev(x);
+    const __half2 h = __floats2half2_rn(f.x, f.y);
+    uint32_t bits;
+    memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+__device__ __forceinline__ uint4 nc_mxfp4_tile_input(uint4 v) {
+    return make_uint4(nc_mxfp4_half_pair(v.x), nc_mxfp4_half_pair(v.y),
+                      nc_mxfp4_half_pair(v.z), nc_mxfp4_half_pair(v.w));
+}
+__device__ __forceinline__ Mxfp4Tile nc_mxfp4_tile_weight(float x) { return __float2half_rn(x); }
+#else
+using Mxfp4Tile = __nv_bfloat16;
+__device__ __forceinline__ uint4 nc_mxfp4_tile_input(uint4 v) { return v; }
+__device__ __forceinline__ Mxfp4Tile nc_mxfp4_tile_weight(float x) { return nc_f32_to_bf16_dev(x); }
+#endif
+#endif
+
+// Tensor Core Grouped Prefill W1+ReLU^2 (sm_120a native mxf8f6f4 block-scaled MMA, sm_80+ WMMA BF16, optional sm_70 WMMA FP16)
 __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     const __nv_bfloat16* __restrict__ latent_in,
     const GpuExpertGroup* __restrict__ groups,
@@ -3820,7 +3845,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
             if (8 + c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c1) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[3], clamp_scale, inv_clamp));
         }
     }
-#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#elif defined(NC_MXFP4_WMMA_TILE)
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
@@ -3832,9 +3857,9 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     if (tid < cnt) s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
     __syncthreads();
 
-    __shared__ __nv_bfloat16 s_A[16][32];
-    __shared__ __nv_bfloat16 s_W[32][32];
-    __shared__ float s_C[16][32];
+    __shared__ __align__(32) Mxfp4Tile s_A[16][32];
+    __shared__ __align__(32) Mxfp4Tile s_W[32][32];
+    __shared__ __align__(32) float s_C[16][32];
 
     const int n_blocks = latent_dim >> 5;
     for (int t0 = 0; t0 < cnt; t0 += 16) {
@@ -3850,7 +3875,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                 if (r < tc) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(
                         latent_in + (int64_t)s_toks[t0 + r] * latent_dim + blk * 32 + c));
-                    *reinterpret_cast<uint4*>(&s_A[r][c]) = v;
+                    *reinterpret_cast<uint4*>(&s_A[r][c]) = nc_mxfp4_tile_input(v);
                 } else {
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
                 }
@@ -3870,7 +3895,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                         uint32_t p = ww[u];
                         #pragma unroll
                         for (int b = 0; b < 8; ++b) {
-                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
+                            s_W[rr][half * 16 + u * 8 + b] = nc_mxfp4_tile_weight(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
                         }
                     }
                 } else {
@@ -3880,8 +3905,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
             }
             __syncthreads();
 
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, Mxfp4Tile, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, Mxfp4Tile, nvcuda::wmma::col_major> b0, b1;
             nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
             nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
             nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
@@ -4036,7 +4061,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
             if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r1], s_wts[t0 + 8 + c1] * acc1[3]);
         }
     }
-#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#elif defined(NC_MXFP4_WMMA_TILE)
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
@@ -4052,9 +4077,9 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     }
     __syncthreads();
 
-    __shared__ __nv_bfloat16 s_A[16][32];
-    __shared__ __nv_bfloat16 s_W[32][32];
-    __shared__ float s_C[16][32];
+    __shared__ __align__(32) Mxfp4Tile s_A[16][32];
+    __shared__ __align__(32) Mxfp4Tile s_W[32][32];
+    __shared__ __align__(32) float s_C[16][32];
 
     const int n_blocks = inter_dim >> 5;
     for (int t0 = 0; t0 < cnt; t0 += 16) {
@@ -4069,7 +4094,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                 if (r < tc) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(
                         inter_in + (int64_t)(grp.tok_offset + t0 + r) * inter_dim + blk * 32 + c));
-                    *reinterpret_cast<uint4*>(&s_A[r][c]) = v;
+                    *reinterpret_cast<uint4*>(&s_A[r][c]) = nc_mxfp4_tile_input(v);
                 } else {
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
                 }
@@ -4088,7 +4113,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                         uint32_t p = ww[u];
                         #pragma unroll
                         for (int b = 0; b < 8; ++b) {
-                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
+                            s_W[rr][half * 16 + u * 8 + b] = nc_mxfp4_tile_weight(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
                         }
                     }
                 } else {
@@ -4098,8 +4123,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
             }
             __syncthreads();
 
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, Mxfp4Tile, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, Mxfp4Tile, nvcuda::wmma::col_major> b0, b1;
             nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
             nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
             nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
@@ -4126,6 +4151,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     (void)latent_accum; (void)latent_dim; (void)inter_dim;
 #endif
 }
+
+#undef NC_MXFP4_WMMA_TILE
 
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,

@@ -28,7 +28,7 @@
 
 namespace strata::nemochonk {
 
-// Tensor-core (nvcuda::wmma) kernels exist only for NVIDIA sm_80+. HIP reports gfx906 as "sm_90" (major 9), so a plain
+// BF16 tensor-core kernels exist only for NVIDIA sm_80+. HIP reports gfx906 as "sm_90" (major 9), so a plain
 // sm_version >= 80 check would select kernels that are compiled out (empty bodies) on HIP: always false there.
 static inline bool nc_tc_ok(int sm) {
 #if defined(STRATA_USE_HIP)
@@ -36,6 +36,15 @@ static inline bool nc_tc_ok(int sm) {
 #else
     return sm >= 80;
 #endif
+}
+
+// Only the grouped MXFP4 kernels have an FP16 tile on Volta. Keep DSA, MQA,
+// Strata S_K and the dense BF16 cache on their existing capability checks.
+static inline bool nc_mxfp4_tc_ok(int sm) {
+#if defined(NC_VOLTA_MXFP4)
+    if (sm == 70) return true;
+#endif
+    return nc_tc_ok(sm);
 }
 
 // On HIP the grouped MXFP4 WMMA TC kernels are compiled out, but the generic grouped kernels run
@@ -3688,8 +3697,8 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = (T >= 32 && nc_mxfp4_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_peer_g = (T >= 32 && peer.active() && nc_mxfp4_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
             GpuGroupPacket* php = nullptr;
@@ -3718,7 +3727,7 @@ struct NcEngine::Impl {
             int p_tok_off = 0, p_grp_cnt = 0;
             const bool use_pcie_cold =
                 (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 &&
-                (nc_tc_ok(g.sm_version) || nc_hip_generic_cold_ok(m.is_kquant)) &&
+                ((m.is_kquant ? nc_tc_ok(g.sm_version) : nc_mxfp4_tc_ok(g.sm_version)) || nc_hip_generic_cold_ok(m.is_kquant)) &&
                 (m.host_arena != nullptr) && !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
             for (int e = 0; e < E; ++e) {
@@ -3956,7 +3965,7 @@ struct NcEngine::Impl {
                             peer.d_latent_in, p_grps, plan.n_peer_groups,
                             p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
                             L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                            (T >= 32 && nc_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                            (T >= 32 && nc_mxfp4_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
                     }
                 }
             }
@@ -4103,7 +4112,7 @@ struct NcEngine::Impl {
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_mxfp4_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
             }
         }
@@ -4186,7 +4195,7 @@ struct NcEngine::Impl {
                 }
             } else {
             const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
-            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u) : ((mxfp4_tc_shape && nc_tc_ok(g.sm_version)) ? 64u : 8u);
+            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u) : ((mxfp4_tc_shape && nc_mxfp4_tc_ok(g.sm_version)) ? 64u : 8u);
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0; base < n_total; base += g.cold_stage_slots) {
                 const int buf = g.cold_stage_cur;
@@ -4252,7 +4261,7 @@ struct NcEngine::Impl {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_cold_groups[buf], c_grps,
                         g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape && nc_tc_ok(g.sm_version));
+                        L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape && nc_mxfp4_tc_ok(g.sm_version));
                 }
                 cudaEventRecord(g.ev_cold_compute[buf], g.stream);
             }
@@ -5494,7 +5503,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const int pcie_cold_mode = pcie_cold_env ? std::atoi(pcie_cold_env) : -1; // -1=auto, 0=off, 1=force
         bool enable_cold_stage = false;
         int cold_min_t = 32;
-        if (Tmax >= 32 && (nc_tc_ok(g.sm_version) || nc_hip_generic_cold_ok(false)) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+        const bool cold_capable = nc_tc_ok(g.sm_version) || nc_hip_generic_cold_ok(false) ||
+                                  (pcie_cold_mode > 0 && !impl_->is_strata && nc_mxfp4_tc_ok(g.sm_version));
+        if (Tmax >= 32 && cold_capable && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
             if (pcie_cold_mode > 0) {
                 enable_cold_stage = true;
                 cold_min_t = 32;
