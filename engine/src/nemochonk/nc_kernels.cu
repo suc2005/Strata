@@ -2167,6 +2167,10 @@ size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads) {
     return (size_t)chunks * (size_t)n_heads * sizeof(GdpWyBlock);
 }
 
+#if !defined(STRATA_USE_HIP)
+#include "nc_gdp_wy16.cuh"
+#endif
+
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
                        const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
@@ -2175,6 +2179,16 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
                        int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
                        bool neg_exp_a_prebaked, bool hh_outer) {
     if (!cublas || !workspace || T <= 0 || n_heads <= 0) return false;
+#if !defined(STRATA_USE_HIP)
+    static const bool wy16 = [] {
+        const char* value = std::getenv("STRATA_NC_VOLTA_WY16");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (wy16 && current_device_sm() == 70 &&
+        nc_gdp_wy16_volta_prefill(workspace, workspace_bytes, q, k, v, decay_raw, beta_raw,
+                                  A_log, dt_bias, ssm_state, out, T, n_heads, decay_lower_bound,
+                                  stream, neg_exp_a_prebaked, hh_outer)) return true;
+#endif
     const size_t per_chunk_bytes = (size_t)n_heads * sizeof(GdpWyBlock);
     const int max_chunks = (int)(workspace_bytes / per_chunk_bytes);
     if (max_chunks < 1) return false;
