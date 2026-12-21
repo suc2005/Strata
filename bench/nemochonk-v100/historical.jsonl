@@ -1,0 +1,10 @@
+{"name": "survey00", "warmup": true, "n": 256, "out": 96, "reused": 0, "pp_tps": 466.769, "tg_tps": 57.6388, "http_ttft_s": 0.5744}
+{"name": "survey01", "warmup": false, "n": 512, "out": 96, "reused": 0, "pp_tps": 938.098, "tg_tps": 74.0776, "http_ttft_s": 0.5717}
+{"name": "survey02", "warmup": false, "n": 4096, "out": 96, "reused": 0, "pp_tps": 2413.75, "tg_tps": 73.4093, "http_ttft_s": 1.7493}
+{"name": "survey03", "warmup": false, "n": 8192, "out": 96, "reused": 0, "pp_tps": 2530.89, "tg_tps": 73.2889, "http_ttft_s": 3.2783}
+{"name": "survey04", "warmup": false, "n": 512, "out": 96, "reused": 0, "pp_tps": 924.052, "tg_tps": 74.7487, "http_ttft_s": 0.5919}
+{"name": "survey05", "warmup": false, "n": 4096, "out": 96, "reused": 0, "pp_tps": 2524.52, "tg_tps": 74.2897, "http_ttft_s": 1.6622}
+{"name": "survey06", "warmup": false, "n": 8192, "out": 96, "reused": 0, "pp_tps": 2514.1, "tg_tps": 76.4817, "http_ttft_s": 3.3189}
+{"name": "survey07", "warmup": false, "n": 512, "out": 96, "reused": 0, "pp_tps": 976.674, "tg_tps": 79.1484, "http_ttft_s": 0.5502}
+{"name": "survey08", "warmup": false, "n": 4096, "out": 96, "reused": 0, "pp_tps": 2449.08, "tg_tps": 75.9689, "http_ttft_s": 1.7109}
+{"name": "survey09", "warmup": false, "n": 8192, "out": 96, "reused": 0, "pp_tps": 2480.47, "tg_tps": 73.011, "http_ttft_s": 3.3418}
